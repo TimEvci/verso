@@ -28,18 +28,23 @@ export async function readEvidence(
   file: string,
   match: string,
   offset: number,
-): Promise<{ offset: number; entries: EvidenceEntry[] }> {
-  if (!existsSync(file)) return { offset: 0, entries: [] };
+): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
+  if (!existsSync(file)) return { offset: 0, entries: [], reset: true };
   const size = statSync(file).size;
-  const start = offset > size ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
-  if (start >= size) return { offset: size, entries: [] };
+  const reset = offset > size;
+  const start = reset ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
+  if (start >= size) return { offset: size, entries: [], reset };
   const chunks: Buffer[] = [];
   for await (const chunk of createReadStream(file, { start, end: size - 1 })) {
     chunks.push(chunk as Buffer);
   }
+  const buffer = Buffer.concat(chunks);
+  const lastNewline = buffer.lastIndexOf(0x0a);
+  if (lastNewline === -1) return { offset: start, entries: [], reset };
   const pattern = new RegExp(match);
   const entries: EvidenceEntry[] = [];
-  Buffer.concat(chunks)
+  buffer
+    .subarray(0, lastNewline)
     .toString("utf8")
     .split("\n")
     .forEach((text, line) => {
@@ -50,7 +55,7 @@ export async function readEvidence(
       );
       entries.push({ line, text: found[0], groups });
     });
-  return { offset: size, entries };
+  return { offset: start + lastNewline + 1, entries, reset };
 }
 
 function runCommand(command: string, cwd: string) {
