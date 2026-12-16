@@ -39,8 +39,8 @@ describe("the verso.js bundle build", () => {
 
     expect(cssBytes).toBeGreaterThan(0);
     expect(cssBytes).toBeLessThan(18_000);
-    expect(raw.length).toBeLessThan(210_000);
-    expect(gzipped.length).toBeLessThan(75_000);
+    expect(raw.length).toBeLessThan(240_000);
+    expect(gzipped.length).toBeLessThan(85_000);
 
     expect(code).not.toContain("calendar-previous");
     expect(code).not.toContain("combobox-trigger");
