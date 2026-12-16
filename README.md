@@ -10,9 +10,9 @@ It has two parts:
 ## Try it
 
 ```sh
-npm ci
-npm run build
-npm run serve -- --manifest checklists/example.yaml --port 4870
+pnpm install
+pnpm build
+pnpm serve --manifest checklists/example.yaml --port 4870
 ```
 
 Then load the overlay in the app named by the manifest's `app` field:
@@ -29,7 +29,7 @@ Results go to `results/<manifest id>.md`.
 
 ## Develop
 
-`npm run check` runs the typecheck, the tests, the build and the skills check.
+`pnpm check` runs the typecheck, the tests, the build and the skills check.
 
 ## Open decisions
 
