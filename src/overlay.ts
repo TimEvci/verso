@@ -1,7 +1,7 @@
 import "@ui-sdk/web/drawer";
-import uiCss from "../node_modules/@ui-sdk/web/browser/web.css";
+import uiCss from "./drawer.css";
 import { type KeyAction, keyAction, SHORTCUTS } from "./keys";
-import type { Item, Manifest, Vote } from "./manifest";
+import { type Item, type Manifest, REPO_RE, type Vote } from "./manifest";
 import { castVote, currentVote, NoteRequired, type Records, type Summary, skipBlocks, summarize, toMarkdown } from "./results";
 import { overlayCss } from "./styles";
 
@@ -55,14 +55,52 @@ interface EvidenceEntry {
   groups: { [key: string]: string };
 }
 
+const escapeAttr = (value: string) => value.replace(/["\\]/g, "\\$&");
+
+function entriesEqual(a: EvidenceEntry[], b: EvidenceEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].text !== b[i].text) return false;
+    const aKeys = Object.keys(a[i].groups);
+    const bKeys = Object.keys(b[i].groups);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (a[i].groups[key] !== b[i].groups[key]) return false;
+    }
+  }
+  return true;
+}
+
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+export function safeNavUrl(
+  raw: string,
+  baseOrigin: string = typeof location !== "undefined" ? location.origin : "http://localhost",
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/\\")) return null;
+  const base = /^https?:\/\//i.test(baseOrigin) ? baseOrigin : "http://localhost";
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, base);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (trimmed.startsWith("/")) {
+    if (parsed.origin !== new URL(base).origin) return null;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  }
+  return parsed.href;
+}
 
 export function fill(template: string, vars: Vars): string {
   return escapeHtml(template).replace(/\{\{(\w+)\}\}/g, (whole, key: string) => {
     const value = vars[key];
     if (value === undefined) return `<mark>${whole}</mark>`;
     const safe = escapeHtml(value);
-    return value.startsWith("/") ? `<a href="${safe}" data-nav>${safe}</a>` : `<code>${safe.replace(/\n/g, "<br>")}</code>`;
+    const navUrl = value.startsWith("/") ? safeNavUrl(value) : null;
+    return navUrl ? `<a href="${escapeHtml(navUrl)}" data-nav>${safe}</a>` : `<code>${safe.replace(/\n/g, "<br>")}</code>`;
   });
 }
 
@@ -97,6 +135,9 @@ export class VersoOverlay extends HTMLElement {
   private manifest?: Manifest;
   private saved!: Saved;
   private evidence: { [key: string]: EvidenceEntry[] } = {};
+  private cursors: { [key: string]: number } = {};
+  private evidenceGen = 0;
+  private refreshingGen = -1;
   private drafts: { [itemId: string]: string } = {};
   private busy = "";
   private output = "";
@@ -109,6 +150,7 @@ export class VersoOverlay extends HTMLElement {
   private openingImperatively = false;
   private preHelpFocus: { element: HTMLElement; selector: string | null } | null = null;
   private poll?: ReturnType<typeof setInterval>;
+  private focusFrame = 0;
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
 
@@ -146,6 +188,10 @@ export class VersoOverlay extends HTMLElement {
 
   disconnectedCallback() {
     clearInterval(this.poll);
+    if (this.focusFrame) {
+      cancelAnimationFrame(this.focusFrame);
+      this.focusFrame = 0;
+    }
     document.removeEventListener("keydown", this.onKey, true);
   }
 
@@ -172,6 +218,14 @@ export class VersoOverlay extends HTMLElement {
     return this.root.querySelector<HTMLElement>("[data-launcher]");
   }
 
+  private schedulePanelFocus() {
+    if (this.focusFrame) cancelAnimationFrame(this.focusFrame);
+    this.focusFrame = requestAnimationFrame(() => {
+      this.focusFrame = 0;
+      if (this.isOpen) this.focusCurrentRow();
+    });
+  }
+
   private setOpen(open: boolean) {
     const drawer = this.drawer;
     if (!drawer) return;
@@ -187,7 +241,7 @@ export class VersoOverlay extends HTMLElement {
       } finally {
         this.openingImperatively = false;
       }
-      requestAnimationFrame(() => this.focusCurrentRow());
+      this.schedulePanelFocus();
     } else {
       this.launcher?.removeAttribute("data-open");
       drawer.open = false;
@@ -198,6 +252,7 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private restoreCloseFocus() {
+    if (!this.isConnected || this.isOpen) return;
     const target = this.opener;
     this.opener = null;
     if (target) {
@@ -214,9 +269,9 @@ export class VersoOverlay extends HTMLElement {
 
   private focusSelector(element: HTMLElement): string | null {
     const row = element.getAttribute("data-row");
-    if (row !== null) return `[data-row="${row}"]`;
+    if (row !== null) return `[data-row="${escapeAttr(row)}"]`;
     const action = element.getAttribute("data-do");
-    if (action !== null) return `[data-do="${action}"]`;
+    if (action !== null) return `[data-do="${escapeAttr(action)}"]`;
     if (element.hasAttribute("data-note")) return "textarea[data-note]";
     if (element.hasAttribute("data-detail")) return "[data-detail]";
     if (element.hasAttribute("data-setup-open")) return "[data-setup-open]";
@@ -228,11 +283,13 @@ export class VersoOverlay extends HTMLElement {
     if (open) {
       const active = this.root.activeElement;
       this.preHelpFocus =
-        active instanceof HTMLElement ? { element: active, selector: this.focusSelector(active) } : null;
+        active instanceof HTMLElement && !active.matches('[data-do="help"]')
+          ? { element: active, selector: this.focusSelector(active) }
+          : null;
       this.help = true;
       this.render();
       if (moveFocus) {
-        this.root.querySelector<HTMLElement>("section.help")?.focus({ preventScroll: true });
+        this.root.querySelector<HTMLElement>("[data-help]")?.focus({ preventScroll: true });
       }
       return;
     }
@@ -256,11 +313,7 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private focusCurrentRow() {
-    if (this.help) {
-      this.root.querySelector<HTMLElement>("section.help")?.focus({ preventScroll: true });
-      return;
-    }
-    const target = this.saved.detail ? "[data-detail]" : `[data-row="${this.saved.current}"]`;
+    const target = this.help ? "[data-help]" : this.saved.detail ? "[data-detail]" : `[data-row="${this.saved.current}"]`;
     this.root.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
   }
 
@@ -277,7 +330,9 @@ export class VersoOverlay extends HTMLElement {
     const path = event.composedPath();
     const inOverlay = path.includes(this);
     const inNote = path.some((node) => node instanceof HTMLTextAreaElement && node.matches("[data-note]"));
-    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote });
+    const onControl = path.some((node) => node instanceof HTMLElement && node.matches("button:not([data-row]), a[href]"));
+    const inList = !this.saved.detail && !this.help;
+    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote, inList, onControl });
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -300,8 +355,7 @@ export class VersoOverlay extends HTMLElement {
         return this.go(Math.max(0, this.saved.current - 1), true);
       case "jump":
         if (action.index > last) return;
-        this.go(action.index, true);
-        return this.showDetail(true);
+        return this.go(action.index, true, true);
       case "details":
         return this.showDetail(true);
       case "vote":
@@ -334,10 +388,15 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private async markEvidence() {
+    const gen = ++this.evidenceGen;
+    this.cursors = {};
     for (const source of this.item.evidence) {
       const response = await fetch(`${this.server}/evidence/${source}`);
+      if (gen !== this.evidenceGen) return;
       const { offset } = (await response.json()) as { offset: number };
+      if (gen !== this.evidenceGen) return;
       this.saved.offsets[this.offsetKey(source)] = offset;
+      this.cursors[source] = offset;
       this.evidence[source] = [];
     }
     this.persist();
@@ -345,21 +404,42 @@ export class VersoOverlay extends HTMLElement {
 
   private async refreshEvidence() {
     if (!this.manifest || this.item.evidence.length === 0) return;
+    const gen = this.evidenceGen;
+    if (this.refreshingGen === gen) return;
+    this.refreshingGen = gen;
     let changed = false;
-    for (const source of this.item.evidence) {
-      const offset = this.saved.offsets[this.offsetKey(source)];
-      if (offset === undefined) {
-        await this.markEvidence();
-        return;
+    try {
+      for (const source of this.item.evidence) {
+        const savedOffset = this.saved.offsets[this.offsetKey(source)];
+        if (savedOffset === undefined) {
+          await this.markEvidence();
+          return;
+        }
+        const cursor = this.cursors[source] ?? savedOffset;
+        const response = await fetch(`${this.server}/evidence/${source}?offset=${cursor}`);
+        if (gen !== this.evidenceGen) return;
+        const { offset: nextOffset, entries, reset = false } = (await response.json()) as {
+          offset: number;
+          entries: EvidenceEntry[];
+          reset?: boolean;
+        };
+        if (gen !== this.evidenceGen) return;
+        this.cursors[source] = nextOffset;
+        const previous = this.evidence[source] ?? [];
+        if (reset || nextOffset < cursor) {
+          if (!entriesEqual(previous, entries)) {
+            this.evidence[source] = entries;
+            changed = true;
+          }
+        } else if (entries.length > 0) {
+          this.evidence[source] = [...previous, ...entries];
+          changed = true;
+        }
       }
-      const response = await fetch(`${this.server}/evidence/${source}?offset=${offset}`);
-      const { entries } = (await response.json()) as { entries: EvidenceEntry[] };
-      if (JSON.stringify(entries) !== JSON.stringify(this.evidence[source] ?? [])) {
-        this.evidence[source] = entries;
-        changed = true;
-      }
+      if (changed && gen === this.evidenceGen) this.renderEvidence();
+    } finally {
+      if (this.refreshingGen === gen) this.refreshingGen = -1;
     }
-    if (changed) this.renderEvidence();
   }
 
   private async runCommand(commandId: string, kind: "setup" | "action") {
@@ -408,11 +488,18 @@ export class VersoOverlay extends HTMLElement {
     }
   }
 
-  private go(index: number, focus = false) {
+  private go(index: number, focus = false, detail?: boolean) {
+    this.evidenceGen++;
     this.saved.current = index;
+    if (detail !== undefined) {
+      this.saved.detail = detail;
+      this.help = false;
+      this.preHelpFocus = null;
+    }
     this.output = "";
     this.error = "";
     this.evidence = {};
+    this.cursors = {};
     this.persist();
     this.render();
     if (focus) this.focusCurrentRow();
@@ -420,9 +507,11 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private navigate(href: string) {
+    const safe = safeNavUrl(href);
+    if (!safe) return;
     this.saved.folded = true;
     this.persist();
-    location.assign(href);
+    location.assign(safe);
   }
 
   private async results(mode: "copy" | "save") {
@@ -447,10 +536,7 @@ export class VersoOverlay extends HTMLElement {
       return;
     }
     const [action, value = ""] = (target.dataset.do ?? "").split(":");
-    if (action === "go") {
-      this.go(Number(value), true);
-      this.showDetail(true);
-    }
+    if (action === "go") this.go(Number(value), true, true);
     if (action === "back") this.showDetail(false);
     if (action === "vote") this.vote(value as Vote);
     if (action === "setup") void this.runCommand(value, "setup");
@@ -458,7 +544,7 @@ export class VersoOverlay extends HTMLElement {
     if (action === "mark") void this.markEvidence().then(() => this.renderEvidence());
     if (action === "copy") void this.results("copy");
     if (action === "save") void this.results("save");
-    if (action === "help") this.setHelp(!this.help, false);
+    if (action === "help") this.setHelp(!this.help, this.help);
   }
 
   private renderEvidence() {
@@ -522,7 +608,7 @@ export class VersoOverlay extends HTMLElement {
       if (open) {
         if (!this.openingImperatively) {
           this.opener = null;
-          requestAnimationFrame(() => this.focusCurrentRow());
+          this.schedulePanelFocus();
         }
       } else {
         this.launcher?.removeAttribute("data-open");
@@ -568,7 +654,7 @@ export class VersoOverlay extends HTMLElement {
     const helpRows = SHORTCUTS.map(
       ([keys, label]) => `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
     ).join("");
-    return `<section class="help" tabindex="-1" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
+    return `<section class="help" data-help tabindex="-1" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
   }
 
   private renderListHtml(manifest: Manifest): string {
@@ -671,30 +757,36 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private renderDetailHtml(manifest: Manifest, item: Item, vars: Vars): string {
-    const prUrl = manifest.repo && item.pr ? `https://github.com/${manifest.repo}/pull/${item.pr}` : "";
+    const prUrl =
+      manifest.repo && REPO_RE.test(manifest.repo) && Number.isInteger(item.pr)
+        ? `https://github.com/${manifest.repo}/pull/${item.pr}`
+        : "";
     const start = vars.start || item.start;
+    const safeStart = start ? safeNavUrl(start) : null;
     const setupBlock = item.setup
       ? `<div class="start" data-setup>
           <div class="start-text">
             <span class="start-title" data-setup-title></span>
             <span class="start-sub" data-setup-sub></span>
           </div>
-          <a class="btn ghost" href="" data-nav data-setup-open hidden>Open ${kbd("O")}</a>
-          <button class="btn primary" data-do="setup:${item.setup.id}" data-setup-btn></button>
+          <button class="btn primary" data-do="setup:${escapeHtml(item.setup.id)}" data-setup-btn></button>
         </div>`
-      : start
-        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(start)}</span></div><a class="btn ghost" href="${escapeHtml(start)}" data-nav>Open ${kbd("O")}</a></div>`
+      : safeStart
+        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(safeStart)}</span></div><a class="btn ghost" href="${escapeHtml(safeStart)}" data-nav>Open ${kbd("O")}</a></div>`
         : "";
 
     const actions = item.actions
-      .map((action, index) => `<button class="btn ghost" data-do="action:${action.id}" data-action-id="${escapeHtml(action.id)}" data-action-index="${index}"></button>`)
+      .map(
+        (action, index) =>
+          `<button class="btn ghost" data-do="action:${escapeHtml(action.id)}" data-action-index="${index}"></button>`,
+      )
       .join("");
 
     return `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
         <div class="meta">
           <button class="back" data-do="back" aria-label="Back to all checks (Escape)">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}</button>
           ${item.tags.map((tag) => `<span class="tag ${escapeHtml(tag)}">${escapeHtml(tag)}</span>`).join("")}
-          ${prUrl ? `<a class="pr" href="${prUrl}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
+          ${prUrl ? `<a class="pr" href="${escapeHtml(prUrl)}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
         </div>
         <h2 class="item-title">${escapeHtml(item.title)}</h2>
         <div data-verdict hidden></div>
@@ -748,17 +840,27 @@ export class VersoOverlay extends HTMLElement {
     if (item.setup) {
       const setup = this.root.querySelector<HTMLElement>("[data-setup]");
       if (setup) {
+        const safeVarsStart = vars.start ? safeNavUrl(vars.start) : null;
         setup.className = `start ${vars.start ? "ready" : ""}`;
         const title = setup.querySelector<HTMLElement>("[data-setup-title]");
         if (title) title.textContent = vars.start ? "Start state ready" : "Needs a start state";
         const sub = setup.querySelector<HTMLElement>("[data-setup-sub]");
         if (sub) sub.textContent = vars.start ? (vars.brand ?? vars.start) : item.setup.label;
-        const openLink = setup.querySelector<HTMLAnchorElement>("[data-setup-open]");
-        if (openLink) {
-          openLink.hidden = !vars.start;
-          if (vars.start) openLink.setAttribute("href", vars.start);
-        }
         const setupBtn = setup.querySelector<HTMLButtonElement>("[data-setup-btn]");
+        let openLink = setup.querySelector<HTMLAnchorElement>("[data-setup-open]");
+        if (safeVarsStart) {
+          if (!openLink) {
+            openLink = document.createElement("a");
+            openLink.className = "btn ghost";
+            openLink.setAttribute("data-nav", "");
+            openLink.setAttribute("data-setup-open", "");
+            openLink.innerHTML = `Open ${kbd("O")}`;
+            setup.insertBefore(openLink, setupBtn);
+          }
+          if (openLink.getAttribute("href") !== safeVarsStart) openLink.setAttribute("href", safeVarsStart);
+        } else if (openLink) {
+          openLink.remove();
+        }
         if (setupBtn) {
           setupBtn.className = `btn ${vars.start ? "ghost" : "primary"}`;
           if (this.busy) setupBtn.setAttribute("aria-disabled", "true");
@@ -784,7 +886,7 @@ export class VersoOverlay extends HTMLElement {
     }
 
     item.actions.forEach((action, index) => {
-      const btn = this.root.querySelector<HTMLButtonElement>(`[data-do="action:${action.id}"]`);
+      const btn = this.root.querySelector<HTMLButtonElement>(`[data-action-index="${index}"]`);
       if (!btn) return;
       if (this.busy) btn.setAttribute("aria-disabled", "true");
       else btn.removeAttribute("aria-disabled");
