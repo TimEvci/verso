@@ -55,6 +55,20 @@ interface EvidenceEntry {
   groups: { [key: string]: string };
 }
 
+function entriesEqual(a: EvidenceEntry[], b: EvidenceEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].text !== b[i].text) return false;
+    const aKeys = Object.keys(a[i].groups);
+    const bKeys = Object.keys(b[i].groups);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (a[i].groups[key] !== b[i].groups[key]) return false;
+    }
+  }
+  return true;
+}
+
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 export function safeNavUrl(
@@ -119,6 +133,9 @@ export class VersoOverlay extends HTMLElement {
   private manifest?: Manifest;
   private saved!: Saved;
   private evidence: { [key: string]: EvidenceEntry[] } = {};
+  private cursors: { [key: string]: number } = {};
+  private evidenceGen = 0;
+  private refreshingGen = -1;
   private drafts: { [itemId: string]: string } = {};
   private busy = "";
   private output = "";
@@ -272,10 +289,15 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private async markEvidence() {
+    const gen = ++this.evidenceGen;
+    this.cursors = {};
     for (const source of this.item.evidence) {
       const response = await fetch(`${this.server}/evidence/${source}`);
+      if (gen !== this.evidenceGen) return;
       const { offset } = (await response.json()) as { offset: number };
+      if (gen !== this.evidenceGen) return;
       this.saved.offsets[this.offsetKey(source)] = offset;
+      this.cursors[source] = offset;
       this.evidence[source] = [];
     }
     this.persist();
@@ -283,21 +305,42 @@ export class VersoOverlay extends HTMLElement {
 
   private async refreshEvidence() {
     if (!this.manifest || this.item.evidence.length === 0) return;
+    const gen = this.evidenceGen;
+    if (this.refreshingGen === gen) return;
+    this.refreshingGen = gen;
     let changed = false;
-    for (const source of this.item.evidence) {
-      const offset = this.saved.offsets[this.offsetKey(source)];
-      if (offset === undefined) {
-        await this.markEvidence();
-        return;
+    try {
+      for (const source of this.item.evidence) {
+        const savedOffset = this.saved.offsets[this.offsetKey(source)];
+        if (savedOffset === undefined) {
+          await this.markEvidence();
+          return;
+        }
+        const cursor = this.cursors[source] ?? savedOffset;
+        const response = await fetch(`${this.server}/evidence/${source}?offset=${cursor}`);
+        if (gen !== this.evidenceGen) return;
+        const { offset: nextOffset, entries, reset = false } = (await response.json()) as {
+          offset: number;
+          entries: EvidenceEntry[];
+          reset?: boolean;
+        };
+        if (gen !== this.evidenceGen) return;
+        this.cursors[source] = nextOffset;
+        const previous = this.evidence[source] ?? [];
+        if (reset || nextOffset < cursor) {
+          if (!entriesEqual(previous, entries)) {
+            this.evidence[source] = entries;
+            changed = true;
+          }
+        } else if (entries.length > 0) {
+          this.evidence[source] = [...previous, ...entries];
+          changed = true;
+        }
       }
-      const response = await fetch(`${this.server}/evidence/${source}?offset=${offset}`);
-      const { entries } = (await response.json()) as { entries: EvidenceEntry[] };
-      if (JSON.stringify(entries) !== JSON.stringify(this.evidence[source] ?? [])) {
-        this.evidence[source] = entries;
-        changed = true;
-      }
+      if (changed && gen === this.evidenceGen) this.renderEvidence();
+    } finally {
+      if (this.refreshingGen === gen) this.refreshingGen = -1;
     }
-    if (changed) this.renderEvidence();
   }
 
   private async runCommand(commandId: string, kind: "setup" | "action") {
@@ -347,10 +390,12 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private go(index: number, focus = false) {
+    this.evidenceGen++;
     this.saved.current = index;
     this.output = "";
     this.error = "";
     this.evidence = {};
+    this.cursors = {};
     this.persist();
     this.render();
     if (focus) this.focusCurrentRow();

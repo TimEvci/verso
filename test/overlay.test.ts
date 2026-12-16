@@ -1,7 +1,62 @@
 // @vitest-environment happy-dom
-import { describe, expect, it, vi } from "vitest";
+// @vitest-environment-options { "url": "http://127.0.0.1:3000/" }
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { stringify } from "yaml";
 import type { Manifest } from "../src/manifest";
 import { ago, fill, hostAllowed, ringGradient, safeNavUrl, VersoOverlay } from "../src/overlay";
+import { createVersoServer } from "../src/serve";
+import { raw } from "./fixtures";
+
+if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
+
+const manifestFixture = {
+  version: 1,
+  id: "app-v1",
+  title: "App v1",
+  repo: "Owner/app",
+  app: "http://127.0.0.1:3000",
+  evidence: { emails: { file: "app.log", match: 'Sending Email to: (?<to>[^"\\s]+)', label: "Emails" } },
+  items: [
+    {
+      id: "invoices.recipients.send",
+      title: "Extra recipients get the invoice",
+      tags: ["money"],
+      steps: ["Send invoice"],
+      expect: "Two emails",
+      evidence: ["emails"],
+      actions: [],
+    },
+    {
+      id: "campaigns.unarchive.reconcile",
+      title: "Unarchive releases payouts",
+      tags: [],
+      steps: ["Unarchive"],
+      expect: "Released",
+      evidence: [],
+      actions: [],
+    },
+  ],
+};
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function jsonResponse(payload: unknown): Response {
+  return { ok: true, status: 200, json: async () => payload } as Response;
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}
 
 describe("the overlay", () => {
   it.each(["127.0.0.1", "localhost", "macbook.local"])("starts on the local host %s", (host) => {
@@ -133,5 +188,263 @@ describe("the overlay", () => {
   ])("says a vote %i seconds old is %s", (seconds, text) => {
     const now = new Date("2026-12-16T12:00:00Z");
     expect(ago(new Date(now.getTime() - seconds * 1000).toISOString(), now)).toBe(text);
+  });
+});
+
+describe("incremental evidence polling", () => {
+  const mounted: Array<{ disconnectedCallback: () => void }> = [];
+
+  afterEach(() => {
+    while (mounted.length) mounted.pop()?.disconnectedCallback();
+    document.body.innerHTML = "";
+    localStorage.clear();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function setAppUrl() {
+    (window as unknown as { happyDOM?: { setURL: (url: string) => void } }).happyDOM?.setURL("http://127.0.0.1:3000/");
+  }
+
+  async function mountOverlay(server: string) {
+    setAppUrl();
+    localStorage.setItem(
+      "verso:app-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "invoices.recipients.send:emails": 10 },
+        current: 0,
+        detail: true,
+      }),
+    );
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      connectedCallback: () => Promise<void>;
+      disconnectedCallback: () => void;
+      refreshEvidence: () => Promise<void>;
+      markEvidence: () => Promise<void>;
+      go: (index: number, focus?: boolean) => void;
+    };
+    el.setAttribute("server", server);
+    mounted.push(el);
+    await el.connectedCallback();
+    return el;
+  }
+
+  function evidenceItems(el: HTMLElement): string[] {
+    return Array.from(el.shadowRoot?.querySelectorAll("[data-evidence] li") ?? []).map((li) => li.textContent ?? "");
+  }
+
+  it("advances the in-memory cursor on polls without mutating localStorage or rewriting DOM when idle", async () => {
+    const urls: string[] = [];
+    let poll = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        urls.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        poll++;
+        if (poll === 1) {
+          return jsonResponse({ offset: 50, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }], reset: false });
+        }
+        if (poll === 2) {
+          return jsonResponse({ offset: 50, entries: [], reset: false });
+        }
+        return jsonResponse({ offset: 95, entries: [{ text: "Sending Email to: bob", groups: { to: "bob" } }], reset: false });
+      }),
+    );
+
+    const el = await mountOverlay("http://127.0.0.1:4870");
+    expect(evidenceItems(el)).toEqual(["alice"]);
+    expect(urls).toEqual(["http://127.0.0.1:4870/manifest.json", "http://127.0.0.1:4870/evidence/emails?offset=10"]);
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
+    const initialLi = panel.querySelector("li");
+
+    // Idle poll: uses cursor 50, zero JSON.stringify calls, zero DOM rewrites
+    await el.refreshEvidence();
+    expect(urls.at(-1)).toBe("http://127.0.0.1:4870/evidence/emails?offset=50");
+    expect(stringifySpy).not.toHaveBeenCalled();
+    expect(panel.querySelector("li")).toBe(initialLi);
+
+    // Append poll: uses cursor 50, appends bob in order without JSON.stringify
+    await el.refreshEvidence();
+    expect(urls.at(-1)).toBe("http://127.0.0.1:4870/evidence/emails?offset=50");
+    expect(stringifySpy).not.toHaveBeenCalled();
+    expect(evidenceItems(el)).toEqual(["alice", "bob"]);
+
+    // Saved mark offset in localStorage remains immutable (10)
+    const saved = JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}");
+    expect(saved.offsets["invoices.recipients.send:emails"]).toBe(10);
+  });
+
+  it("replaces stale entries on reset and skips DOM rewrite when already empty", async () => {
+    let poll = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        poll++;
+        if (poll === 1) {
+          return jsonResponse({ offset: 80, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }], reset: false });
+        }
+        if (poll === 2) {
+          return jsonResponse({ offset: 30, entries: [{ text: "Sending Email to: fresh", groups: { to: "fresh" } }], reset: true });
+        }
+        return jsonResponse({ offset: 0, entries: [], reset: true });
+      }),
+    );
+
+    const el = await mountOverlay("http://127.0.0.1:4870");
+    expect(evidenceItems(el)).toEqual(["alice"]);
+
+    // Truncated with new entry
+    await el.refreshEvidence();
+    expect(evidenceItems(el)).toEqual(["fresh"]);
+
+    // Deleted file -> clears to waiting state
+    await el.refreshEvidence();
+    expect(evidenceItems(el)).toEqual(["Waiting for the app"]);
+
+    // Still deleted -> reset=true with [] should not rewrite DOM
+    const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
+    const waitingLi = panel.querySelector("li");
+    await el.refreshEvidence();
+    expect(panel.querySelector("li")).toBe(waitingLi);
+  });
+
+  it("resets cursors and discards stale in-flight poll responses when switching items or clearing", async () => {
+    const urls: string[] = [];
+    const pending = deferred<Response>();
+    let evidenceCall = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        urls.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        if (url.endsWith("/evidence/emails")) return jsonResponse({ offset: 200, entries: [] });
+        evidenceCall++;
+        if (evidenceCall === 1) {
+          return jsonResponse({ offset: 60, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }], reset: false });
+        }
+        if (evidenceCall === 2) {
+          return pending.promise;
+        }
+        return jsonResponse({ offset: 90, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }, { text: "Sending Email to: bob", groups: { to: "bob" } }], reset: false });
+      }),
+    );
+
+    const el = await mountOverlay("http://127.0.0.1:4870");
+    expect(evidenceItems(el)).toEqual(["alice"]);
+
+    // Start a slow poll on item 0 (cursor=60), then switch to item 1 before it finishes
+    const slowPoll = el.refreshEvidence();
+    el.go(1);
+    pending.resolve(jsonResponse({ offset: 75, entries: [{ text: "Sending Email to: stale", groups: { to: "stale" } }], reset: false }));
+    await slowPoll;
+
+    // Return to item 0 -> cursor was cleared, so it replays from saved mark offset 10
+    el.go(0);
+    await flushMicrotasks();
+    expect(urls.at(-1)).toBe("http://127.0.0.1:4870/evidence/emails?offset=10");
+    expect(evidenceItems(el)).toEqual(["alice", "bob"]);
+
+    // Clear (markEvidence) updates both saved mark offset and cursor to 200
+    await el.markEvidence();
+    const saved = JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}");
+    expect(saved.offsets["invoices.recipients.send:emails"]).toBe(200);
+  });
+
+  it("transfers only deltas across 10 consecutive polls against the real companion server", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "verso-e2e-"));
+    const log = path.join(dir, "app.log");
+    const manifestPath = path.join(dir, "checklist.yaml");
+    writeFileSync(manifestPath, stringify(raw));
+    writeFileSync(log, "boot\n");
+    const server = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(dir, "results") });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    try {
+      // Seed 20 matching lines after mark offset 5 ("boot\n")
+      for (let i = 0; i < 20; i++) {
+        appendFileSync(log, `{"message":"📧 Sending Email to: user${i}@example.com"}\n`);
+      }
+
+      const realFetch = globalThis.fetch.bind(globalThis);
+      const evidenceSizes: number[] = [];
+      const evidenceUrls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL, init?: RequestInit) => {
+          const url = String(input);
+          const response = await realFetch(input, init);
+          if (url.includes("/evidence/emails?offset=")) {
+            const text = await response.text();
+            evidenceUrls.push(url);
+            evidenceSizes.push(Buffer.byteLength(text, "utf8"));
+            return { ok: response.ok, status: response.status, json: async () => JSON.parse(text) } as Response;
+          }
+          return response;
+        }),
+      );
+
+      setAppUrl();
+      localStorage.setItem(
+        "verso:app-v1",
+        JSON.stringify({
+          records: {},
+          vars: {},
+          offsets: { "invoices.recipients.send:emails": 5 },
+          current: 0,
+          detail: true,
+        }),
+      );
+
+      const el = document.createElement("verso-overlay") as HTMLElement & {
+        connectedCallback: () => Promise<void>;
+        disconnectedCallback: () => void;
+        refreshEvidence: () => Promise<void>;
+      };
+      el.setAttribute("server", base);
+      mounted.push(el);
+      await el.connectedCallback();
+      expect(evidenceSizes.length).toBe(1);
+
+      // Run 9 more idle polls (total 10 consecutive polls)
+      for (let i = 0; i < 9; i++) {
+        await el.refreshEvidence();
+      }
+
+      expect(evidenceSizes.length).toBe(10);
+      const initialBytes = evidenceSizes[0];
+      const idleBytes = evidenceSizes.slice(1);
+      expect(initialBytes).toBeGreaterThan(1000);
+      // Every idle poll should transfer only the minimal empty JSON payload (< 64 bytes)
+      for (const size of idleBytes) {
+        expect(size).toBeLessThan(64);
+      }
+      // First poll uses mark offset 5; subsequent polls advance past 5
+      expect(evidenceUrls[0]).toContain("offset=5");
+      for (const url of evidenceUrls.slice(1)) {
+        expect(url).not.toContain("offset=5");
+      }
+
+      // Append a new matching line -> only the delta transfers and appends in order
+      appendFileSync(log, '{"message":"📧 Sending Email to: late@example.com"}\n');
+      await el.refreshEvidence();
+      expect(evidenceSizes.at(-1)).toBeLessThan(200);
+      expect(evidenceItems(el).at(-1)).toBe("late@example.com");
+      expect(evidenceItems(el).length).toBe(21);
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
