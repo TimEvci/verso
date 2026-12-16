@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { appendFileSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import * as manifestModule from "../src/manifest";
-import { createVersoServer } from "../src/serve";
+import { createVersoServer, resolveResultsFile } from "../src/serve";
 import { raw } from "./fixtures";
 
 vi.mock("../src/manifest", { spy: true });
@@ -74,7 +74,52 @@ describe("the Verso companion server", () => {
 
   it("saves the results file", async () => {
     const response = await fetch(`${base}/results`, { method: "POST", headers: { origin: app }, body: "## App v1\n" });
+    expect(response.status).toBe(200);
     expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
+  });
+
+  it("never writes results outside resultsDir when a manifest has a traversal id", async () => {
+    const isolated = mkdtempSync(path.join(tmpdir(), "verso-traversal-"));
+    const resultsDir = path.join(isolated, "results");
+    const manifestFile = path.join(isolated, "checklist.yaml");
+    const traversal = structuredClone(raw);
+    traversal.id = "../escaped-canary";
+    writeFileSync(manifestFile, stringify(traversal));
+
+    const testServer = createVersoServer({ manifestFile, resultsDir });
+    await new Promise<void>((resolve) => testServer.listen(0, "127.0.0.1", resolve));
+    try {
+      const testBase = `http://127.0.0.1:${(testServer.address() as AddressInfo).port}`;
+      const response = await fetch(`${testBase}/results`, {
+        method: "POST",
+        headers: { origin: app },
+        body: "VERSO_TRAVERSAL_CANARY",
+      });
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(existsSync(path.join(isolated, "escaped-canary.md"))).toBe(false);
+    } finally {
+      testServer.close();
+    }
+  });
+});
+
+describe("resolveResultsFile", () => {
+  const resultsDir = path.join(tmpdir(), "verso-results");
+
+  it.each(["app-v1", "example-v1"])("resolves direct child for valid id %s", (id) => {
+    expect(resolveResultsFile(resultsDir, id)).toBe(path.resolve(resultsDir, `${id}.md`));
+  });
+
+  it.each([
+    "../escaped-canary",
+    "a/b",
+    "a\\b",
+    "../verso-results-evil/canary",
+    "/etc/passwd",
+    "bad\0id",
+    "",
+  ])("rejects unsafe id %s", (id) => {
+    expect(resolveResultsFile(resultsDir, id)).toBeNull();
   });
 });
 
