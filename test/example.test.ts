@@ -1,5 +1,5 @@
-import type { AddressInfo } from "node:net";
 import { mkdtempSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -19,7 +19,9 @@ describe("the example checklist", () => {
   it("uses every manifest feature", () => {
     const manifest = loadManifest(manifestFile);
     expect(Object.keys(manifest.evidence)).toEqual(["orders", "webhooks"]);
-    expect(manifest.items.some((i) => i.setup && i.actions.length && i.tags.length && i.pr && i.evidence.length)).toBe(true);
+    expect(manifest.items.some((i) => i.setup && i.actions.length && i.tags.length && i.pr && i.evidence.length)).toBe(
+      true,
+    );
     expect(manifest.items.some((i) => i.start)).toBe(true);
     expect(manifest.items.some((i) => i.steps.some((s) => s.includes("{{")))).toBe(true);
   });

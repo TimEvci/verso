@@ -5,7 +5,7 @@ import { hash, raw } from "./fixtures";
 
 const now = new Date("2026-12-16T10:00:00Z");
 const manifest = parseManifest(raw, hash);
-const [money, plain] = manifest.items as [typeof manifest.items[0], typeof manifest.items[0]];
+const [money, plain] = manifest.items as [(typeof manifest.items)[0], (typeof manifest.items)[0]];
 
 describe("votes", () => {
   it("a failed check needs a note", () => {
@@ -59,7 +59,13 @@ describe("votes", () => {
         ...raw,
         items: [
           ...raw.items,
-          { id: "auth.session.revoke", title: "Revoked session logs out", tags: ["auth"], steps: ["Revoke"], expect: "Logged out" },
+          {
+            id: "auth.session.revoke",
+            title: "Revoked session logs out",
+            tags: ["auth"],
+            steps: ["Revoke"],
+            expect: "Logged out",
+          },
         ],
       },
       hash,

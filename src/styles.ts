@@ -142,6 +142,8 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .list-toast { margin: 0 12px 12px; }
 .detail:focus:not(:focus-visible) { outline: none; }
 .detail:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.help:focus:not(:focus-visible) { outline: none; }
+.help:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .back {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; margin-right: 2px;
   border: 1px solid var(--control-edge); border-radius: 6px; background: var(--bg); color: var(--text-2);
@@ -292,7 +294,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .launcher-count, .sub, .row-when, .count, .back { font-variant-numeric: tabular-nums; }
 @media (prefers-contrast: more) {
   :host { --border: var(--text-2); --border-2: var(--text-2); --control-edge: var(--text-2); --control-strong: var(--text); --focus: var(--text); --text-3: var(--text-2); }
-  :focus-visible, .detail:focus-visible { outline-width: 3px; outline-color: var(--text); }
-  .detail:focus-visible { outline-offset: -3px; }
+  :focus-visible, .detail:focus-visible, .help:focus-visible { outline-width: 3px; outline-color: var(--text); }
+  .detail:focus-visible, .help:focus-visible { outline-offset: -3px; }
 }
 `;
