@@ -1,6 +1,6 @@
 import "@ui-sdk/web/drawer";
 import uiCss from "../node_modules/@ui-sdk/web/browser/web.css";
-import { type KeyAction, keyAction, SHORTCUTS } from "./keys";
+import { type KeyAction, type ShortcutEnv, failNoteError, formatShortcut, isApplePlatform, keyAction, shortcutsFor } from "./keys";
 import type { Item, Manifest, Vote } from "./manifest";
 import { castVote, currentVote, NoteRequired, type Records, type Summary, skipBlocks, summarize, toMarkdown } from "./results";
 import { overlayCss } from "./styles";
@@ -104,8 +104,13 @@ export class VersoOverlay extends HTMLElement {
   private help = false;
   private popped = "";
   private poll?: ReturnType<typeof setInterval>;
+  private wideQuery?: MediaQueryList;
+  private coarseQuery?: MediaQueryList;
+  private shellWide?: boolean;
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
+  private readonly onWideChange = () => this.onViewportChange();
+  private readonly onPointerChange = () => this.render();
 
   get server(): string {
     return this.getAttribute("server") ?? "";
@@ -120,7 +125,9 @@ export class VersoOverlay extends HTMLElement {
     sheet.replaceSync(`${uiCss}\n${overlayCss}`);
     this.root.adoptedStyleSheets = [sheet];
     const response = await fetch(`${this.server}/manifest.json`);
+    if (!this.isConnected) return;
     const manifest = (await response.json()) as Manifest;
+    if (!this.isConnected) return;
     if (new URL(manifest.app).origin !== location.origin) {
       console.warn(`verso: this checklist is for ${manifest.app}, not ${location.origin}`);
       return;
@@ -128,6 +135,10 @@ export class VersoOverlay extends HTMLElement {
     this.manifest = manifest;
     this.saved = load(manifest);
     this.saved.current = Math.min(this.saved.current, manifest.items.length - 1);
+    this.wideQuery = matchMedia("(min-width: 768px)");
+    this.wideQuery.addEventListener("change", this.onWideChange);
+    this.coarseQuery = matchMedia("(pointer: coarse)");
+    this.coarseQuery.addEventListener("change", this.onPointerChange);
     this.render();
     this.root.addEventListener("click", (event) => this.onClick(event));
     this.root.addEventListener("input", (event) => {
@@ -142,6 +153,8 @@ export class VersoOverlay extends HTMLElement {
   disconnectedCallback() {
     clearInterval(this.poll);
     document.removeEventListener("keydown", this.onKey, true);
+    this.wideQuery?.removeEventListener("change", this.onWideChange);
+    this.coarseQuery?.removeEventListener("change", this.onPointerChange);
   }
 
   private persist() {
@@ -317,7 +330,7 @@ export class VersoOverlay extends HTMLElement {
       else this.render();
     } catch (error) {
       if (!(error instanceof NoteRequired)) throw error;
-      this.error = "Say what is wrong, then press ⌘↵ or Fail.";
+      this.error = failNoteError(this.shortcutEnv);
       this.saved.detail = true;
       this.render();
       this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.focus({ preventScroll: true });
@@ -402,22 +415,56 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private get wide() {
-    return matchMedia("(min-width: 768px)").matches;
+    return (this.wideQuery ?? matchMedia("(min-width: 768px)")).matches;
+  }
+
+  private get coarse() {
+    return (this.coarseQuery ?? matchMedia("(pointer: coarse)")).matches;
+  }
+
+  private get shortcutEnv(): ShortcutEnv {
+    return { apple: isApplePlatform(), coarse: this.coarse };
+  }
+
+  private onViewportChange() {
+    if (!this.manifest) return;
+    const wide = this.wide;
+    if (this.drawer && this.shellWide === wide) return;
+    const noteEl = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    const noteFocused = noteEl !== null && this.root.activeElement === noteEl;
+    const selectionStart = noteFocused ? noteEl.selectionStart : null;
+    const selectionEnd = noteFocused ? noteEl.selectionEnd : null;
+    if (noteEl) this.drafts[this.item.id] = noteEl.value;
+    if (this.drawer) this.saved.folded = !this.isOpen;
+    this.shell();
+    this.render();
+    if (noteFocused) {
+      const nextNote = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+      if (nextNote) {
+        nextNote.focus({ preventScroll: true });
+        if (selectionStart !== null && selectionEnd !== null) nextNote.setSelectionRange(selectionStart, selectionEnd);
+      }
+    }
   }
 
   private shell() {
     const wide = this.wide;
+    this.shellWide = wide;
     const placement = wide
       ? 'side="right" modal="false" close-on-outside-press="false" driver="pointer"'
       : 'side="bottom" snap-points="0.55,0.94" modal-above="0.55"';
-    this.root.innerHTML = `
-      <ui-drawer ${placement} ${this.saved.folded ? "" : "default-open"} dismissible="false">
+    this.drawer?.remove();
+    this.root.innerHTML = "<div data-portal></div>";
+    const template = document.createElement("template");
+    template.innerHTML = `
+      <ui-drawer ${placement} container="[data-portal]" ${this.saved.folded ? "" : "default-open"} dismissible="false">
         <ui-drawer-trigger><button class="launcher" data-launcher aria-keyshortcuts="Alt+V"></button></ui-drawer-trigger>
         <ui-drawer-content class="${wide ? "side" : "sheet"}" ${this.saved.folded ? "hidden" : ""} initial-focus="none" final-focus="none">
           ${wide ? "" : '<ui-drawer-handle><button aria-label="Resize the checklist"></button></ui-drawer-handle>'}
           <div class="panel" data-panel></div>
         </ui-drawer-content>
       </ui-drawer>`;
+    this.root.append(template.content);
     const drawer = this.drawer as HTMLElement;
     drawer.addEventListener("openchange", (event) => {
       this.saved.folded = !(event as CustomEvent<{ value: boolean }>).detail.value;
@@ -440,14 +487,25 @@ export class VersoOverlay extends HTMLElement {
     const focusedRow = this.root.activeElement?.getAttribute("data-row");
     const detailFocused = Boolean(this.root.activeElement?.hasAttribute("data-detail"));
 
+    const env = this.shortcutEnv;
+    const toggleShortcut = formatShortcut("toggle", env);
+    const enterShortcut = formatShortcut("enter", env);
+
     const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
     const allDone = done === summary.total;
     launcher.className = `launcher ${summary.status}${allDone ? " done" : ""}`;
-    launcher.title = "Verso checklist (⌥V)";
+    launcher.title = env.coarse ? "Verso checklist" : `Verso checklist (${toggleShortcut.text})`;
     launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
       allDone ? (summary.failed ? ICONS.fail : ICONS.pass) : ICONS.mark
-    }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span></span><span class="launcher-label">Verso ${kbd("⌥")}${kbd("V")}</span>`;
-    launcher.setAttribute("aria-label", `Verso checklist, ${done} of ${summary.total} checked. Alt V.`);
+    }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span></span><span class="launcher-label">Verso${
+      env.coarse ? "" : ` ${toggleShortcut.keys.map(kbd).join("")}`
+    }</span>`;
+    launcher.setAttribute(
+      "aria-label",
+      env.coarse
+        ? `Verso checklist, ${done} of ${summary.total} checked.`
+        : `Verso checklist, ${done} of ${summary.total} checked. ${toggleShortcut.text}.`,
+    );
 
     const segments = manifest.items
       .map((entry) => `<span class="seg ${currentVote(this.saved.records, entry)?.vote ?? "open"}"></span>`)
@@ -508,15 +566,27 @@ export class VersoOverlay extends HTMLElement {
       )
       .join("");
 
-    const helpRows = SHORTCUTS.map(
-      ([keys, label]) => `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
-    ).join("");
+    const helpRows = shortcutsFor(env)
+      .map(([keys, label]) => `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`)
+      .join("");
 
-    const helpView = `<section class="help" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
+    const helpView = env.coarse
+      ? `<section class="help" aria-label="Touch guide">
+          <h3>Reviewing on touch</h3>
+          <ul>
+            <li><span>Open a check</span><span class="hint">Tap any item</span></li>
+            <li><span>Resize or close</span><span class="hint">Drag the handle or tap ×</span></li>
+            <li><span>Fail a check</span><span class="hint">Write a note, then tap Fail</span></li>
+            <li><span>Skip a check</span><span class="hint">Skipping money or auth blocks release</span></li>
+            <li><span>Export results</span><span class="hint">Tap Copy or Save at the bottom</span></li>
+          </ul>
+          <p class="hint">Tap a check to inspect steps and evidence, then choose Pass, Fail, or Skip.</p>
+        </section>`
+      : `<section class="help" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${toggleShortcut.keys.map(kbd).join("")} works everywhere.</p></section>`;
 
     const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
       <footer class="foot list-foot">
-        <span>${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check</span>
+        <span class="foot-hint">${kbd(enterShortcut.text)} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check</span>
         <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
       </footer>
       ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
@@ -552,7 +622,11 @@ export class VersoOverlay extends HTMLElement {
           <button class="vote skip${record?.vote === "skip" ? " chosen" : ""}" data-do="vote:skip" aria-pressed="${record?.vote === "skip"}" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip ${kbd("S")}</button>
         </div>
         <div class="foot">
-          <span>${skipBlocks(item) ? "A skip here blocks the release" : `${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list`}</span>
+          ${
+            skipBlocks(item)
+              ? '<span class="foot-warning">A skip here blocks the release</span>'
+              : `<span class="foot-hint">${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list</span>`
+          }
           <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
         </div>
       </footer>`;
@@ -564,7 +638,7 @@ export class VersoOverlay extends HTMLElement {
           <ui-drawer-title class="title">${escapeHtml(manifest.title)}</ui-drawer-title>
           <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}</ui-drawer-description>
         </div>
-        <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${kbd("?")}</button>
+        <button class="icon" data-do="help" aria-label="${env.coarse ? "Help" : "Keyboard shortcuts"}" aria-pressed="${this.help}"><span class="icon-glyph" aria-hidden="true">?</span></button>
         <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
       </header>
       <div class="segments" aria-hidden="true">${segments}</div>

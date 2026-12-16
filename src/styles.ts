@@ -131,7 +131,7 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
   border: 0; border-radius: 6px; background: transparent; color: var(--text-3); cursor: pointer;
 }
 .icon:hover, .icon[aria-pressed="true"] { background: var(--hover); color: var(--text); }
-.icon kbd { border: 0; background: transparent; font-size: 12px; color: inherit; }
+.icon-glyph { font: 500 12px/1 var(--mono); color: inherit; }
 
 .segments { display: flex; gap: 3px; padding: 0 16px 10px; }
 .seg { flex: 1; height: 3px; border-radius: 2px; background: var(--bg-3); }
@@ -269,7 +269,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .vote kbd { margin-left: 2px; }
 .foot { display: flex; justify-content: space-between; align-items: center; color: var(--text-3); font-size: 11.5px; }
 .foot > span { display: inline-flex; align-items: center; gap: 4px; }
-.foot-actions { gap: 12px !important; }
+.foot-actions { margin-left: auto; gap: 12px !important; }
 
 .help { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 16px; }
 .help h3 { margin: 0 0 8px; font-size: 11.5px; font-weight: 500; color: var(--text-3); }
@@ -280,10 +280,14 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 @media (pointer: coarse) {
   kbd { display: none; }
   .row { min-height: 44px; }
-  .btn, .vote, .icon { min-height: 44px; }
+  .btn, .vote, .icon, .back, .link, .pr { min-height: 44px; }
+  .btn, .back, .link { min-width: 44px; }
   .icon { width: 44px; }
+  .back { height: auto; padding: 0 12px 0 8px; }
+  .link { padding: 0 10px; justify-content: center; }
   .note textarea { min-height: 44px; font-size: 16px; }
-  .foot > span:first-child { visibility: hidden; }
+  .foot { flex-wrap: wrap; gap: 4px 12px; }
+  .foot-hint { display: none; }
 }
 
 .launcher-count, .sub, .row-when, .count, .back { font-variant-numeric: tabular-nums; }

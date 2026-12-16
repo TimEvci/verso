@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type KeyContext, keyAction } from "../src/keys";
+import { type KeyContext, failNoteError, formatShortcut, isApplePlatform, keyAction, shortcutsFor } from "../src/keys";
 
 const key = (key: string, extra: Partial<{ code: string; altKey: boolean; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }> = {}) => ({
   key,
@@ -61,5 +61,35 @@ describe("keyboard shortcuts", () => {
     expect(keyAction(key("Escape"), note)).toEqual({ type: "leaveNote" });
     expect(keyAction(key("Enter", { metaKey: true }), note)).toEqual({ type: "submitNote" });
     expect(keyAction(key("Enter", { ctrlKey: true }), note)).toEqual({ type: "submitNote" });
+  });
+
+  it("detects Apple platforms vs Windows and Linux", () => {
+    expect(isApplePlatform({ platform: "MacIntel" })).toBe(true);
+    expect(isApplePlatform({ userAgentData: { platform: "macOS" } })).toBe(true);
+    expect(isApplePlatform({ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)" })).toBe(true);
+    expect(isApplePlatform({ platform: "Win32" })).toBe(false);
+    expect(isApplePlatform({ platform: "Linux x86_64" })).toBe(false);
+  });
+
+  it("formats shortcuts for macOS and non-macOS platforms", () => {
+    expect(formatShortcut("toggle", { apple: true })).toEqual({ keys: ["⌥", "V"], text: "⌥V" });
+    expect(formatShortcut("submitNote", { apple: true })).toEqual({ keys: ["⌘", "↵"], text: "⌘↵" });
+    expect(formatShortcut("toggle", { apple: false })).toEqual({ keys: ["Alt", "V"], text: "Alt+V" });
+    expect(formatShortcut("submitNote", { apple: false })).toEqual({ keys: ["Ctrl", "Enter"], text: "Ctrl+Enter" });
+
+    const macList = shortcutsFor({ apple: true });
+    expect(macList[0]?.[0]).toEqual(["⌥", "V"]);
+    expect(macList.find(([, label]) => label === "Fail with the note")?.[0]).toEqual(["⌘", "↵"]);
+
+    const winList = shortcutsFor({ apple: false });
+    expect(winList[0]?.[0]).toEqual(["Alt", "V"]);
+    expect(winList.find(([, label]) => label === "Fail with the note")?.[0]).toEqual(["Ctrl", "Enter"]);
+  });
+
+  it("adapts fail-note validation copy to platform and pointer type", () => {
+    expect(failNoteError({ apple: true, coarse: false })).toBe("Say what is wrong, then press ⌘↵ or Fail.");
+    expect(failNoteError({ apple: false, coarse: false })).toBe("Say what is wrong, then press Ctrl+Enter or Fail.");
+    expect(failNoteError({ apple: true, coarse: true })).toBe("Say what is wrong, then tap Fail.");
+    expect(failNoteError({ apple: false, coarse: true })).toBe("Say what is wrong, then tap Fail.");
   });
 });
