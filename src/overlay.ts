@@ -1,7 +1,7 @@
 import "@ui-sdk/web/drawer";
 import uiCss from "../node_modules/@ui-sdk/web/browser/web.css";
 import { type KeyAction, keyAction, SHORTCUTS } from "./keys";
-import type { Item, Manifest, Vote } from "./manifest";
+import { type Item, type Manifest, REPO_RE, type Vote } from "./manifest";
 import { castVote, currentVote, NoteRequired, type Records, type Summary, skipBlocks, summarize, toMarkdown } from "./results";
 import { overlayCss } from "./styles";
 
@@ -57,12 +57,34 @@ interface EvidenceEntry {
 
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+export function safeNavUrl(
+  raw: string,
+  baseOrigin: string = typeof location !== "undefined" ? location.origin : "http://localhost",
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("/\\")) return null;
+  const base = /^https?:\/\//i.test(baseOrigin) ? baseOrigin : "http://localhost";
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, base);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (trimmed.startsWith("/")) {
+    if (parsed.origin !== new URL(base).origin) return null;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  }
+  return parsed.href;
+}
+
 export function fill(template: string, vars: Vars): string {
   return escapeHtml(template).replace(/\{\{(\w+)\}\}/g, (whole, key: string) => {
     const value = vars[key];
     if (value === undefined) return `<mark>${whole}</mark>`;
     const safe = escapeHtml(value);
-    return value.startsWith("/") ? `<a href="${safe}" data-nav>${safe}</a>` : `<code>${safe.replace(/\n/g, "<br>")}</code>`;
+    const navUrl = value.startsWith("/") ? safeNavUrl(value) : null;
+    return navUrl ? `<a href="${escapeHtml(navUrl)}" data-nav>${safe}</a>` : `<code>${safe.replace(/\n/g, "<br>")}</code>`;
   });
 }
 
@@ -336,9 +358,11 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private navigate(href: string) {
+    const safe = safeNavUrl(href);
+    if (!safe) return;
     this.saved.folded = true;
     this.persist();
-    location.assign(href);
+    location.assign(safe);
   }
 
   private async results(mode: "copy" | "save") {
@@ -434,8 +458,13 @@ export class VersoOverlay extends HTMLElement {
     const record = currentVote(this.saved.records, item);
     const vars = this.saved.vars[item.id] ?? {};
     const done = summary.passed + summary.failed + summary.skipped;
-    const prUrl = manifest.repo && item.pr ? `https://github.com/${manifest.repo}/pull/${item.pr}` : "";
+    const prUrl =
+      manifest.repo && REPO_RE.test(manifest.repo) && Number.isInteger(item.pr)
+        ? `https://github.com/${manifest.repo}/pull/${item.pr}`
+        : "";
     const start = vars.start || item.start;
+    const safeVarsStart = vars.start ? safeNavUrl(vars.start) : null;
+    const safeStart = start ? safeNavUrl(start) : null;
     const note = this.drafts[item.id] ?? record?.note ?? "";
     const focusedRow = this.root.activeElement?.getAttribute("data-row");
     const detailFocused = Boolean(this.root.activeElement?.hasAttribute("data-detail"));
@@ -492,19 +521,19 @@ export class VersoOverlay extends HTMLElement {
             <span class="start-title">${vars.start ? "Start state ready" : "Needs a start state"}</span>
             <span class="start-sub">${vars.start ? escapeHtml(vars.brand ?? vars.start) : escapeHtml(item.setup.label)}</span>
           </div>
-          ${vars.start ? `<a class="btn ghost" href="${escapeHtml(vars.start)}" data-nav>Open ${kbd("O", { hidden: true })}</a>` : ""}
-          <button class="btn ${vars.start ? "ghost" : "primary"}" data-do="setup:${item.setup.id}" ${this.busy ? "disabled" : ""}>
+          ${safeVarsStart ? `<a class="btn ghost" href="${escapeHtml(safeVarsStart)}" data-nav>Open ${kbd("O", { hidden: true })}</a>` : ""}
+          <button class="btn ${vars.start ? "ghost" : "primary"}" data-do="setup:${escapeHtml(item.setup.id)}" ${this.busy ? "disabled" : ""}>
             ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : vars.start ? `Recreate ${kbd("R", { hidden: true })}` : `Create ${kbd("R", { hidden: true })}`}
           </button>
         </div>`
-      : start
-        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(start)}</span></div><a class="btn ghost" href="${escapeHtml(start)}" data-nav>Open ${kbd("O", { hidden: true })}</a></div>`
+      : safeStart
+        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(safeStart)}</span></div><a class="btn ghost" href="${escapeHtml(safeStart)}" data-nav>Open ${kbd("O", { hidden: true })}</a></div>`
         : "";
 
     const actions = item.actions
       .map(
         (action, index) =>
-          `<button class="btn ghost" data-do="action:${action.id}" ${this.busy ? "disabled" : ""}>${this.busy === action.id ? '<span class="spinner"></span>Running' : escapeHtml(action.label)} ${index === 0 ? kbd("A", { hidden: true }) : ""}</button>`,
+          `<button class="btn ghost" data-do="action:${escapeHtml(action.id)}" ${this.busy ? "disabled" : ""}>${this.busy === action.id ? '<span class="spinner"></span>Running' : escapeHtml(action.label)} ${index === 0 ? kbd("A", { hidden: true }) : ""}</button>`,
       )
       .join("");
 
@@ -525,7 +554,7 @@ export class VersoOverlay extends HTMLElement {
         <div class="meta">
           <button class="back" data-do="back" aria-keyshortcuts="Escape">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}<span class="sr"> Back to all checks</span></button>
           ${item.tags.map((tag) => `<span class="tag ${escapeHtml(tag)}">${escapeHtml(tag)}</span>`).join("")}
-          ${prUrl ? `<a class="pr" href="${prUrl}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
+          ${prUrl ? `<a class="pr" href="${escapeHtml(prUrl)}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
         </div>
         <h2 class="item-title">${escapeHtml(item.title)}</h2>
         ${verdict}

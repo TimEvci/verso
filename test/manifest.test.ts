@@ -23,12 +23,69 @@ describe("parseManifest", () => {
     ["an id without a dot", (m: any) => (m.items[1].id = "flat"), /screen\.element\.case/],
     ["an item with no steps", (m: any) => (m.items[1].steps = []), /steps/],
     ["a bad regular expression", (m: any) => (m.evidence.emails.match = "("), /regular expression/],
+    ["a nested quantifier regular expression", (m: any) => (m.evidence.emails.match = "^(a+)+$"), /unsafe regular expression/],
+    ["a star-in-star regular expression", (m: any) => (m.evidence.emails.match = "(a*)*b"), /unsafe regular expression/],
+    ["a nullable repetition regular expression", (m: any) => (m.evidence.emails.match = "^(a?)+b$"), /unsafe regular expression/],
+    ["an overlapping alternation inside repetition", (m: any) => (m.evidence.emails.match = "(a|aa)+"), /unsafe regular expression/],
+    ["overlapping character classes inside repetition", (m: any) => (m.evidence.emails.match = "(\\w|\\d)+"), /unsafe regular expression/],
+    ["a backreference regular expression", (m: any) => (m.evidence.emails.match = "([a-z]+)\\1+"), /unsafe regular expression/],
+    ["adjacent overlapping unbounded quantifiers", (m: any) => (m.evidence.emails.match = "a+a+b"), /unsafe regular expression/],
+    ["grouped adjacent overlapping unbounded quantifiers", (m: any) => (m.evidence.emails.match = "(a+)(a+)b"), /unsafe regular expression/],
+    ["an overly long regular expression", (m: any) => (m.evidence.emails.match = "a".repeat(513)), /maximum length/],
     ["another version", (m: any) => (m.version = 2), /version/],
+    ["a repo with quotes", (m: any) => (m.repo = 'Owner/app" onclick="alert(1)'), /owner\/repo/],
+    ["a repo without a slash", (m: any) => (m.repo = "OwnerOnly"), /owner\/repo/],
+    ["a repo with extra path segments", (m: any) => (m.repo = "Owner/app/extra"), /owner\/repo/],
+    ["a setup id with quotes", (m: any) => (m.items[0].setup.id = 'setup" onclick="alert(1)'), /letters, digits, hyphens, or underscores/],
+    ["an action id with quotes", (m: any) => (m.items[0].actions[0].id = 'resend" autofocus onfocus="alert(1)'), /letters, digits, hyphens, or underscores/],
+    ["a javascript: start URL", (m: any) => (m.items[1].start = "javascript:alert(1)"), /start/],
+    ["a mixed-case padded javascript: start URL", (m: any) => (m.items[1].start = "   JaVaScRiPt:alert(1) "), /start/],
+    ["a data: start URL", (m: any) => (m.items[1].start = "data:text/html,<script>alert(1)</script>"), /start/],
+    ["a protocol-relative start URL", (m: any) => (m.items[1].start = "//evil.example/phish"), /start/],
+    ["a backslash protocol-relative start URL", (m: any) => (m.items[1].start = "/\\evil.example/phish"), /start/],
+    ["a cross-origin start URL", (m: any) => (m.items[1].start = "https://evil.example/orders"), /start/],
+    ["a relative start path without leading slash", (m: any) => (m.items[1].start = "orders/42"), /start/],
+    ["a parent traversal manifest id", (m: any) => (m.id = "../escaped-canary"), /single-segment identifier/],
+    ["a manifest id with a forward slash", (m: any) => (m.id = "a/b"), /single-segment identifier/],
+    ["a manifest id with a backslash", (m: any) => (m.id = "a\\b"), /single-segment identifier/],
+    ["a manifest id with a leading dot", (m: any) => (m.id = ".hidden"), /single-segment identifier/],
+    ["a manifest id containing ..", (m: any) => (m.id = "app..v1"), /single-segment identifier/],
+    ["a manifest id with whitespace", (m: any) => (m.id = "app v1"), /single-segment identifier/],
+    ["a manifest id with a null byte", (m: any) => (m.id = "app\0v1"), /single-segment identifier/],
   ])("refuses %s", (_name, change, message) => {
     const broken = structuredClone(raw);
     change(broken);
     expect(() => parseManifest(broken, hash)).toThrow(ManifestError);
     expect(() => parseManifest(broken, hash)).toThrow(message);
+  });
+
+  it("accepts safe relative and same-origin start URLs", () => {
+    const withRelative = structuredClone(raw);
+    (withRelative.items[1] as any).start = "/orders?status=refunded";
+    expect(parseManifest(withRelative, hash).items[1]?.start).toBe("/orders?status=refunded");
+
+    const withOrigin = structuredClone(raw);
+    (withOrigin.items[1] as any).start = "http://127.0.0.1:3000/orders/42";
+    expect(parseManifest(withOrigin, hash).items[1]?.start).toBe("http://127.0.0.1:3000/orders/42");
+  });
+
+  it("accepts safe evidence regular expressions including disjoint alternations and quantifiers", () => {
+    for (const pattern of [
+      "order placed: (?<order>\\d+) total=(?<total>\\S+)",
+      "webhook (?<event>payment\\.[a-z_]+) for order (?<order>\\d+)",
+      "(?:foo|bar)+ \\S+\\s+\\S+",
+      "a".repeat(512),
+    ]) {
+      const valid = structuredClone(raw);
+      valid.evidence.emails.match = pattern;
+      expect(() => parseManifest(valid, hash)).not.toThrow();
+    }
+  });
+
+  it.each(["app-v1", "example-v1", "release_2.0"])("accepts valid manifest id %s", (id) => {
+    const valid = structuredClone(raw);
+    valid.id = id;
+    expect(parseManifest(valid, hash).id).toBe(id);
   });
 
   it("finds only commands the manifest declares", () => {
