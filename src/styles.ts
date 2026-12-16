@@ -24,6 +24,7 @@ export const overlayCss = `
   --on-status: #ffffff;
   --shadow: 0 0 0 1px rgb(0 0 0 / .04), 0 8px 24px rgb(0 0 0 / .10), 0 2px 6px rgb(0 0 0 / .06);
   --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --target-min: 24px;
   color-scheme: light;
   font: 13px/1.5 var(--font-inter, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -112,8 +113,8 @@ kbd + kbd { margin-left: 3px; }
   padding: 0; display: flex; flex-direction: column;
 }
 ui-drawer-handle { display: flex; justify-content: center; padding: 6px 0 0; }
-ui-drawer-handle button { width: 56px; height: 20px; padding: 0; border: 0; background: transparent; position: relative; cursor: grab; }
-ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12px; border-radius: 999px; background: var(--border-2); }
+ui-drawer-handle button { width: 56px; min-width: var(--target-min); min-height: var(--target-min); padding: 0; border: 0; background: transparent; position: relative; cursor: grab; }
+ui-drawer-handle button::after { content: ""; position: absolute; left: 12px; right: 12px; top: 50%; height: 4px; transform: translateY(-50%); border-radius: 999px; background: var(--border-2); }
 
 .panel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 
@@ -142,7 +143,7 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .list-toast { margin: 0 12px 12px; }
 .detail:focus { outline: none; }
 .back {
-  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; margin-right: 2px;
+  display: inline-flex; align-items: center; gap: 4px; min-width: var(--target-min); min-height: var(--target-min); padding: 0 8px 0 4px; margin-right: 2px;
   border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text-2);
   font: 500 12px/1 inherit; font-family: inherit; cursor: pointer;
 }
@@ -190,8 +191,8 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
   font-size: 11px; font-weight: 500; color: var(--text-2);
 }
 .tag.money::before, .tag.auth::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: #e2a33b; vertical-align: 1px; }
-.pr { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); font-size: 12px; text-decoration: none; }
-.pr:hover { color: var(--text); }
+.pr { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: var(--target-min); min-height: var(--target-min); padding: 0 6px; border-radius: 6px; color: var(--text-2); font-size: 12px; text-decoration: none; }
+.pr:hover { background: var(--hover); color: var(--text); text-decoration: none; }
 .pr svg { width: 12px; height: 12px; }
 .item-title { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.35; letter-spacing: -.01em; }
 
@@ -239,8 +240,8 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .btn.primary:hover { border-color: var(--text-3); }
 .btn:disabled { opacity: .55; cursor: default; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.link { border: 0; background: none; padding: 0; color: var(--text-3); font: inherit; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
-.link:hover { color: var(--text); }
+.link { border: 0; background: none; min-width: var(--target-min); min-height: var(--target-min); padding: 0 6px; border-radius: 6px; color: var(--text-3); font: inherit; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+.link:hover { background: var(--hover); color: var(--text); }
 .spinner { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; }
 @keyframes spin { to { transform: rotate(1turn); } }
 .toast { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--bg-2); color: var(--text-2); font: 11.5px var(--mono); overflow-wrap: anywhere; }
@@ -278,11 +279,13 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .help .hint { color: var(--text-3); font-size: 12px; }
 
 @media (pointer: coarse) {
+  :host { --target-min: 44px; }
   kbd { display: none; }
-  .row { min-height: 44px; }
-  .btn, .vote, .icon { min-height: 44px; }
-  .icon { width: 44px; }
-  .note textarea { min-height: 44px; font-size: 16px; }
+  .row { min-height: var(--target-min); }
+  .btn, .vote, .icon { min-height: var(--target-min); }
+  .btn, .vote { min-width: var(--target-min); }
+  .icon { width: var(--target-min); min-width: var(--target-min); }
+  .note textarea { min-height: var(--target-min); font-size: 16px; }
   .foot > span:first-child { visibility: hidden; }
 }
 
