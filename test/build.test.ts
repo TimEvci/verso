@@ -17,10 +17,14 @@ afterAll(() => {
 
 describe("the verso.js bundle build", () => {
   it("stays under the CSS and bundle size budgets without importing web.css", () => {
-    execFileSync(process.execPath, [path.join(ROOT, "scripts", "build.mjs"), "--outfile", outFile, "--metafile", metaFile], {
-      cwd: ROOT,
-      stdio: "pipe",
-    });
+    execFileSync(
+      process.execPath,
+      [path.join(ROOT, "scripts", "build.mjs"), "--outfile", outFile, "--metafile", metaFile],
+      {
+        cwd: ROOT,
+        stdio: "pipe",
+      },
+    );
 
     const raw = readFileSync(outFile);
     const code = raw.toString("utf8");

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { type KeyContext, keyAction } from "../src/keys";
 
-const key = (key: string, extra: Partial<{ code: string; altKey: boolean; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }> = {}) => ({
+const key = (
+  key: string,
+  extra: Partial<{ code: string; altKey: boolean; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }> = {},
+) => ({
   key,
   code: extra.code ?? `Key${key.toUpperCase()}`,
   altKey: false,

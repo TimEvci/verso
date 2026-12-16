@@ -64,8 +64,7 @@ interface BundleSnapshot {
   etag: string;
 }
 
-const sameStat = (a: FileStatKey, b: FileStatKey) =>
-  a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+const sameStat = (a: FileStatKey, b: FileStatKey) => a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
 
 const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 

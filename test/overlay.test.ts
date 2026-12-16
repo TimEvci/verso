@@ -128,7 +128,9 @@ describe("the overlay", () => {
 
   it("allows safe relative and http/https URLs in safeNavUrl", () => {
     expect(safeNavUrl("/orders/42?a=1#top", "http://127.0.0.1:3000")).toBe("/orders/42?a=1#top");
-    expect(safeNavUrl("http://127.0.0.1:3000/orders/42", "http://127.0.0.1:3000")).toBe("http://127.0.0.1:3000/orders/42");
+    expect(safeNavUrl("http://127.0.0.1:3000/orders/42", "http://127.0.0.1:3000")).toBe(
+      "http://127.0.0.1:3000/orders/42",
+    );
     expect(safeNavUrl("https://example.com/path", "http://127.0.0.1:3000")).toBe("https://example.com/path");
   });
 
@@ -150,7 +152,13 @@ describe("the overlay", () => {
 
   it("escapes attribute quotes and blocks unsafe URLs when rendering and navigating", () => {
     if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
-    const el = document.createElement("verso-overlay") as any;
+    const el = document.createElement("verso-overlay") as unknown as {
+      manifest: Manifest;
+      saved: Record<string, unknown> & { current: number };
+      shadowRoot: ShadowRoot;
+      render(): void;
+      navigate(url: string): void;
+    };
     const manifest: Manifest = {
       version: 1,
       id: "xss-test",
@@ -226,7 +234,9 @@ describe("the overlay", () => {
     expect(ringGradient({ passed: 3, failed: 1, skipped: 1, total: 6 })).toBe(
       "conic-gradient(var(--pass) 0.0deg 180.0deg, var(--fail) 180.0deg 240.0deg, var(--skip) 240.0deg 300.0deg, var(--ring-track) 300.0deg 360deg)",
     );
-    expect(ringGradient({ passed: 0, failed: 0, skipped: 0, total: 0 })).toBe("conic-gradient(var(--ring-track) 0.0deg 360deg)");
+    expect(ringGradient({ passed: 0, failed: 0, skipped: 0, total: 0 })).toBe(
+      "conic-gradient(var(--ring-track) 0.0deg 360deg)",
+    );
   });
 
   it.each([
@@ -245,10 +255,10 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
   let clipboardWrite: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    HTMLElement.prototype.showPopover = function () {};
-    HTMLElement.prototype.hidePopover = function () {};
+    HTMLElement.prototype.showPopover = () => {};
+    HTMLElement.prototype.hidePopover = () => {};
     Element.prototype.getAnimations = () => [];
-    Element.prototype.scrollIntoView = function () {};
+    Element.prototype.scrollIntoView = () => {};
     (window as unknown as { happyDOM?: { setURL(url: string): void } }).happyDOM?.setURL("http://localhost:3000/");
     localStorage.clear();
     document.body.innerHTML = "";
@@ -261,7 +271,12 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
       const url = String(input);
       if (url.endsWith("/manifest.json")) return jsonResponse(MANIFEST);
       if (url.includes("/run/first-check/seed")) {
-        return jsonResponse({ code: 0, stdout: "seeded", stderr: "", json: { vars: { brand: "Acme" }, start: "/acme" } });
+        return jsonResponse({
+          code: 0,
+          stdout: "seeded",
+          stderr: "",
+          json: { vars: { brand: "Acme" }, start: "/acme" },
+        });
       }
       if (url.includes("/run/first-check/ping")) {
         return jsonResponse({ code: 0, stdout: "pong", stderr: "" });
@@ -567,12 +582,20 @@ describe("incremental evidence polling", () => {
         if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
         poll++;
         if (poll === 1) {
-          return jsonResponse({ offset: 50, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }], reset: false });
+          return jsonResponse({
+            offset: 50,
+            entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }],
+            reset: false,
+          });
         }
         if (poll === 2) {
           return jsonResponse({ offset: 50, entries: [], reset: false });
         }
-        return jsonResponse({ offset: 95, entries: [{ text: "Sending Email to: bob", groups: { to: "bob" } }], reset: false });
+        return jsonResponse({
+          offset: 95,
+          entries: [{ text: "Sending Email to: bob", groups: { to: "bob" } }],
+          reset: false,
+        });
       }),
     );
 
@@ -610,10 +633,18 @@ describe("incremental evidence polling", () => {
         if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
         poll++;
         if (poll === 1) {
-          return jsonResponse({ offset: 80, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }], reset: false });
+          return jsonResponse({
+            offset: 80,
+            entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }],
+            reset: false,
+          });
         }
         if (poll === 2) {
-          return jsonResponse({ offset: 30, entries: [{ text: "Sending Email to: fresh", groups: { to: "fresh" } }], reset: true });
+          return jsonResponse({
+            offset: 30,
+            entries: [{ text: "Sending Email to: fresh", groups: { to: "fresh" } }],
+            reset: true,
+          });
         }
         return jsonResponse({ offset: 0, entries: [], reset: true });
       }),
@@ -651,12 +682,23 @@ describe("incremental evidence polling", () => {
         if (url.endsWith("/evidence/emails")) return jsonResponse({ offset: 200, entries: [] });
         evidenceCall++;
         if (evidenceCall === 1) {
-          return jsonResponse({ offset: 60, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }], reset: false });
+          return jsonResponse({
+            offset: 60,
+            entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }],
+            reset: false,
+          });
         }
         if (evidenceCall === 2) {
           return pending.promise;
         }
-        return jsonResponse({ offset: 90, entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }, { text: "Sending Email to: bob", groups: { to: "bob" } }], reset: false });
+        return jsonResponse({
+          offset: 90,
+          entries: [
+            { text: "Sending Email to: alice", groups: { to: "alice" } },
+            { text: "Sending Email to: bob", groups: { to: "bob" } },
+          ],
+          reset: false,
+        });
       }),
     );
 
@@ -666,7 +708,13 @@ describe("incremental evidence polling", () => {
     // Start a slow poll on item 0 (cursor=60), then switch to item 1 before it finishes
     const slowPoll = el.refreshEvidence();
     el.go(1);
-    pending.resolve(jsonResponse({ offset: 75, entries: [{ text: "Sending Email to: stale", groups: { to: "stale" } }], reset: false }));
+    pending.resolve(
+      jsonResponse({
+        offset: 75,
+        entries: [{ text: "Sending Email to: stale", groups: { to: "stale" } }],
+        reset: false,
+      }),
+    );
     await slowPoll;
 
     // Return to item 0 -> cursor was cleared, so it replays from saved mark offset 10
