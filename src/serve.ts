@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createReadStream, readFileSync } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,51 @@ const COMMAND_TIMEOUT_MS = 180_000;
 const MAX_EVIDENCE_BYTES = 256 * 1024;
 
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
+
+interface FileStatKey {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+}
+
+interface ManifestSnapshot {
+  stat: FileStatKey;
+  manifest: Manifest;
+  appOrigin: string;
+  cors: Record<string, string>;
+  sanitizedJson: string;
+}
+
+interface BundleSnapshot {
+  stat: FileStatKey;
+  content: Buffer;
+}
+
+const sameStat = (a: FileStatKey, b: FileStatKey) =>
+  a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+
+const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+
+async function fileSize(file: string): Promise<number | undefined> {
+  try {
+    return (await stat(file)).size;
+  } catch (error) {
+    if (isEnoent(error)) return undefined;
+    throw error;
+  }
+}
+
+function sanitizeManifest(manifest: Manifest) {
+  const { cwd: _cwd, ...rest } = manifest;
+  return {
+    ...rest,
+    items: rest.items.map(({ setup, actions, ...item }) => ({
+      ...item,
+      setup: setup && { id: setup.id, label: setup.label },
+      actions: actions.map(({ id, label }) => ({ id, label })),
+    })),
+  };
+}
 
 export function loadManifest(file: string): Manifest {
   return parseManifest(parseYaml(readFileSync(file, "utf8")), hash);
@@ -29,8 +74,8 @@ export async function readEvidence(
   match: string,
   offset: number,
 ): Promise<{ offset: number; entries: EvidenceEntry[] }> {
-  if (!existsSync(file)) return { offset: 0, entries: [] };
-  const size = statSync(file).size;
+  const size = await fileSize(file);
+  if (size === undefined) return { offset: 0, entries: [] };
   const start = offset > size ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
   if (start >= size) return { offset: size, entries: [] };
   const chunks: Buffer[] = [];
@@ -96,25 +141,116 @@ export interface ServeOptions {
 
 export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
-  return createServer(async (request: IncomingMessage, response: ServerResponse) => {
-    const send = (status: number, payload: unknown, type = "application/json") => {
-      response.writeHead(status, { "content-type": type, ...cors });
-      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
-    };
-    let manifest: Manifest;
+  const bundleFile = path.join(ROOT, "dist", "verso.js");
+
+  let cachedManifest: ManifestSnapshot | undefined;
+  let inFlightManifest: { token: object; stat: FileStatKey; promise: Promise<ManifestSnapshot> } | undefined;
+
+  let cachedBundle: BundleSnapshot | undefined;
+  let inFlightBundle: { token: object; stat: FileStatKey; promise: Promise<Buffer | undefined> } | undefined;
+
+  async function getManifestSnapshot(): Promise<ManifestSnapshot> {
+    let info: FileStatKey;
     try {
-      manifest = loadManifest(manifestFile);
+      const stats = await stat(manifestFile);
+      info = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+    } catch (error) {
+      cachedManifest = undefined;
+      throw error;
+    }
+    if (cachedManifest && sameStat(cachedManifest.stat, info)) return cachedManifest;
+    if (inFlightManifest && sameStat(inFlightManifest.stat, info)) return inFlightManifest.promise;
+
+    const token = {};
+    const promise = (async () => {
+      try {
+        const raw = await readFile(manifestFile, "utf8");
+        const manifest = parseManifest(parseYaml(raw), hash);
+        const appOrigin = new URL(manifest.app).origin;
+        const cors = {
+          "access-control-allow-origin": appOrigin,
+          "access-control-allow-methods": "GET, POST",
+          "access-control-allow-headers": "content-type",
+          vary: "origin",
+        };
+        const snapshot: ManifestSnapshot = {
+          stat: info,
+          manifest,
+          appOrigin,
+          cors,
+          sanitizedJson: JSON.stringify(sanitizeManifest(manifest)),
+        };
+        if (inFlightManifest?.token === token) {
+          cachedManifest = snapshot;
+        }
+        return snapshot;
+      } catch (error) {
+        cachedManifest = undefined;
+        throw error;
+      } finally {
+        if (inFlightManifest?.token === token) {
+          inFlightManifest = undefined;
+        }
+      }
+    })();
+
+    inFlightManifest = { token, stat: info, promise };
+    return promise;
+  }
+
+  async function getBundle(): Promise<Buffer | undefined> {
+    let info: FileStatKey;
+    try {
+      const stats = await stat(bundleFile);
+      info = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+    } catch (error) {
+      if (isEnoent(error)) {
+        cachedBundle = undefined;
+        return undefined;
+      }
+      throw error;
+    }
+    if (cachedBundle && sameStat(cachedBundle.stat, info)) return cachedBundle.content;
+    if (inFlightBundle && sameStat(inFlightBundle.stat, info)) return inFlightBundle.promise;
+
+    const token = {};
+    const promise = (async () => {
+      try {
+        const content = await readFile(bundleFile);
+        if (inFlightBundle?.token === token) {
+          cachedBundle = { stat: info, content };
+        }
+        return content;
+      } catch (error) {
+        if (isEnoent(error)) {
+          cachedBundle = undefined;
+          return undefined;
+        }
+        throw error;
+      } finally {
+        if (inFlightBundle?.token === token) {
+          inFlightBundle = undefined;
+        }
+      }
+    })();
+
+    inFlightBundle = { token, stat: info, promise };
+    return promise;
+  }
+
+  return createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    let snapshot: ManifestSnapshot;
+    try {
+      snapshot = await getManifestSnapshot();
     } catch (error) {
       response.writeHead(500, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: (error as Error).message }));
       return;
     }
-    const appOrigin = new URL(manifest.app).origin;
-    const cors = {
-      "access-control-allow-origin": appOrigin,
-      "access-control-allow-methods": "GET, POST",
-      "access-control-allow-headers": "content-type",
-      vary: "origin",
+    const { manifest, appOrigin, cors } = snapshot;
+    const send = (status: number, payload: unknown, type = "application/json") => {
+      response.writeHead(status, { "content-type": type, ...cors });
+      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
     };
     const url = new URL(request.url ?? "/", "http://verso.local");
     if (request.method === "OPTIONS") return send(204, "", "text/plain");
@@ -123,20 +259,16 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     }
 
     if (request.method === "GET" && url.pathname === "/verso.js") {
-      const file = path.join(ROOT, "dist", "verso.js");
-      if (!existsSync(file)) return send(404, "Run npm run build first", "text/plain");
-      return send(200, readFileSync(file, "utf8"), "text/javascript");
+      const bundle = await getBundle();
+      if (bundle === undefined) return send(404, "Run npm run build first", "text/plain");
+      response.writeHead(200, { "content-type": "text/javascript", "content-length": String(bundle.byteLength), ...cors });
+      response.end(bundle);
+      return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {
-      const { cwd: _cwd, ...rest } = manifest;
-      return send(200, {
-        ...rest,
-        items: rest.items.map(({ setup, actions, ...item }) => ({
-          ...item,
-          setup: setup && { id: setup.id, label: setup.label },
-          actions: actions.map(({ id, label }) => ({ id, label })),
-        })),
-      });
+      response.writeHead(200, { "content-type": "application/json", ...cors });
+      response.end(snapshot.sanitizedJson);
+      return;
     }
     const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
     if (request.method === "GET" && evidence) {
@@ -144,7 +276,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       if (!source) return send(404, { error: "No such evidence source" });
       const offset = Number(url.searchParams.get("offset") ?? "-1");
       const file = path.resolve(baseDir, source.file);
-      if (offset < 0) return send(200, { offset: existsSync(file) ? statSync(file).size : 0, entries: [] });
+      if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
       return send(200, await readEvidence(file, source.match, offset));
     }
     const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
