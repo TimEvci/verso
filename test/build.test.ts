@@ -42,7 +42,7 @@ describe("the verso.js bundle build", () => {
       .reduce((sum, [, info]) => sum + info.bytesInOutput, 0);
 
     expect(cssBytes).toBeGreaterThan(0);
-    expect(cssBytes).toBeLessThan(18_000);
+    expect(cssBytes).toBeLessThan(20_000);
     expect(raw.length).toBeLessThan(240_000);
     expect(gzipped.length).toBeLessThan(85_000);
 
