@@ -1,0 +1,55 @@
+version: 1
+id: example-v1
+title: Example shop v1
+repo: owner/shop
+app: http://127.0.0.1:3000
+cwd: ..
+evidence:
+  orders:
+    label: Orders the shop placed
+    file: ../results/example-shop.log
+    match: 'order placed: (?<order>\d+) total=(?<total>\S+)'
+  webhooks:
+    label: Payment webhooks received
+    file: ../results/example-shop.log
+    match: 'webhook (?<event>payment\.[a-z_]+) for order (?<order>\d+)'
+items:
+  - id: checkout.coupon.applied
+    title: A coupon lowers the order total once
+    pr: 1
+    tags: [money]
+    setup:
+      label: Create a cart with one item
+      run: >-
+        echo '{"start":"/cart/42","vars":{"cart":"/cart/42","coupon":"WELCOME10","total":"9.00"}}'
+    steps:
+      - Open the cart {{cart}}.
+      - Enter the coupon {{coupon}} and tap Apply.
+      - Tap Place order.
+    expect: "The cart shows a total of {{total}}. One order appears below with total={{total}}."
+    evidence: [orders]
+    actions:
+      - id: place
+        label: Simulate the shop placing the order
+        run: 'mkdir -p results && echo "order placed: 42 total=9.00" >> results/example-shop.log'
+  - id: checkout.webhook.redelivery
+    title: A redelivered payment webhook changes nothing
+    pr: 1
+    tags: [money]
+    start: /orders/42
+    steps:
+      - Do this after the check before it.
+      - Tap Clear beside "What happened".
+      - Tap "Redeliver the payment webhook".
+    expect: One new payment.succeeded webhook for order 42 shows below. No new order shows.
+    evidence: [webhooks, orders]
+    actions:
+      - id: redeliver
+        label: Redeliver the payment webhook
+        run: 'mkdir -p results && echo "webhook payment.succeeded for order 42" >> results/example-shop.log'
+  - id: orders.list.empty-state
+    title: The order list explains an empty state
+    start: /orders?status=refunded
+    steps:
+      - Open {{start}}.
+    expect: The page says "No refunded orders" and offers a link back to all orders.

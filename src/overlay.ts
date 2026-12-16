@@ -1,0 +1,583 @@
+import "@ui-sdk/web/drawer";
+import uiCss from "../node_modules/@ui-sdk/web/browser/web.css";
+import { type KeyAction, keyAction, SHORTCUTS } from "./keys";
+import type { Item, Manifest, Vote } from "./manifest";
+import { castVote, currentVote, NoteRequired, type Records, type Summary, skipBlocks, summarize, toMarkdown } from "./results";
+import { overlayCss } from "./styles";
+
+export const ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+
+export function hostAllowed(hostname: string): boolean {
+  return ALLOWED_HOSTS.includes(hostname) || hostname.endsWith(".local");
+}
+
+export function ringGradient(summary: Pick<Summary, "passed" | "failed" | "skipped" | "total">): string {
+  const total = Math.max(1, summary.total);
+  const stops: string[] = [];
+  let at = 0;
+  for (const [count, color] of [
+    [summary.passed, "var(--pass)"],
+    [summary.failed, "var(--fail)"],
+    [summary.skipped, "var(--skip)"],
+  ] as const) {
+    if (!count) continue;
+    const end = at + (count / total) * 360;
+    stops.push(`${color} ${at.toFixed(1)}deg ${end.toFixed(1)}deg`);
+    at = end;
+  }
+  stops.push(`var(--ring-track) ${at.toFixed(1)}deg 360deg`);
+  return `conic-gradient(${stops.join(", ")})`;
+}
+
+export function ago(iso: string, now: Date): string {
+  const seconds = Math.max(0, Math.round((now.getTime() - new Date(iso).getTime()) / 1000));
+  if (seconds < 45) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  return new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+type Vars = { [key: string]: string };
+
+interface Saved {
+  records: Records;
+  vars: { [itemId: string]: Vars };
+  offsets: { [key: string]: number };
+  current: number;
+  folded?: boolean;
+  detail?: boolean;
+}
+
+interface EvidenceEntry {
+  text: string;
+  groups: { [key: string]: string };
+}
+
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+export function fill(template: string, vars: Vars): string {
+  return escapeHtml(template).replace(/\{\{(\w+)\}\}/g, (whole, key: string) => {
+    const value = vars[key];
+    if (value === undefined) return `<mark>${whole}</mark>`;
+    const safe = escapeHtml(value);
+    return value.startsWith("/") ? `<a href="${safe}" data-nav>${safe}</a>` : `<code>${safe.replace(/\n/g, "<br>")}</code>`;
+  });
+}
+
+const ICONS = {
+  open: '<svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.2 1.6"/></svg>',
+  pass: '<svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="6.5" fill="currentColor"/><path d="M4.2 7.2l1.9 1.9 3.7-3.9" fill="none" stroke="var(--on-status)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  fail: '<svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="6.5" fill="currentColor"/><path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="var(--on-status)" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  skip: '<svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4.5 7h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  back: '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M8.5 3.5L5 7l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  close: '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  external: '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M5.5 3H3v8h8V8.5M8 3h3v3M11 3L6.5 7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  mark: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="1.75" width="12.5" height="12.5" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5 8.2l2 2 4-4.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
+
+const VOTE_LABEL: { [vote in Vote | "open"]: string } = { pass: "Passed", fail: "Failed", skip: "Skipped", open: "Open" };
+
+const kbd = (keys: string) => `<kbd>${escapeHtml(keys)}</kbd>`;
+
+function storageKey(manifest: Manifest) {
+  return `verso:${manifest.id}`;
+}
+
+function load(manifest: Manifest): Saved {
+  try {
+    const raw = localStorage.getItem(storageKey(manifest));
+    if (raw) return { records: {}, vars: {}, offsets: {}, current: 0, ...JSON.parse(raw) };
+  } catch {}
+  return { records: {}, vars: {}, offsets: {}, current: 0 };
+}
+
+export class VersoOverlay extends HTMLElement {
+  private manifest?: Manifest;
+  private saved!: Saved;
+  private evidence: { [key: string]: EvidenceEntry[] } = {};
+  private drafts: { [itemId: string]: string } = {};
+  private busy = "";
+  private output = "";
+  private error = "";
+  private help = false;
+  private popped = "";
+  private poll?: ReturnType<typeof setInterval>;
+  private root = this.attachShadow({ mode: "open" });
+  private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
+
+  get server(): string {
+    return this.getAttribute("server") ?? "";
+  }
+
+  async connectedCallback() {
+    if (!hostAllowed(location.hostname)) {
+      console.warn(`verso: refused to start on ${location.hostname}`);
+      return;
+    }
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`${uiCss}\n${overlayCss}`);
+    this.root.adoptedStyleSheets = [sheet];
+    const response = await fetch(`${this.server}/manifest.json`);
+    const manifest = (await response.json()) as Manifest;
+    if (new URL(manifest.app).origin !== location.origin) {
+      console.warn(`verso: this checklist is for ${manifest.app}, not ${location.origin}`);
+      return;
+    }
+    this.manifest = manifest;
+    this.saved = load(manifest);
+    this.saved.current = Math.min(this.saved.current, manifest.items.length - 1);
+    this.render();
+    this.root.addEventListener("click", (event) => this.onClick(event));
+    this.root.addEventListener("input", (event) => {
+      const target = event.target as HTMLElement;
+      if (target.matches("textarea[data-note]")) this.drafts[this.item.id] = (target as HTMLTextAreaElement).value;
+    });
+    document.addEventListener("keydown", this.onKey, true);
+    this.poll = setInterval(() => this.refreshEvidence(), 2000);
+    await this.refreshEvidence();
+  }
+
+  disconnectedCallback() {
+    clearInterval(this.poll);
+    document.removeEventListener("keydown", this.onKey, true);
+  }
+
+  private persist() {
+    if (!this.manifest) return;
+    try {
+      localStorage.setItem(storageKey(this.manifest), JSON.stringify(this.saved));
+    } catch {}
+  }
+
+  private get item(): Item {
+    return (this.manifest as Manifest).items[this.saved.current] as Item;
+  }
+
+  private get drawer() {
+    return this.root.querySelector("ui-drawer") as (HTMLElement & { open: boolean }) | null;
+  }
+
+  private get isOpen() {
+    return Boolean(this.drawer?.open);
+  }
+
+  private setOpen(open: boolean) {
+    const drawer = this.drawer;
+    if (!drawer) return;
+    drawer.open = open;
+    this.saved.folded = !open;
+    this.persist();
+    if (open) requestAnimationFrame(() => this.focusCurrentRow());
+  }
+
+  private focusCurrentRow() {
+    const target = this.saved.detail ? "[data-detail]" : `[data-row="${this.saved.current}"]`;
+    this.root.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
+  }
+
+  private showDetail(detail: boolean) {
+    this.saved.detail = detail;
+    this.help = false;
+    this.persist();
+    this.render();
+    this.focusCurrentRow();
+  }
+
+  private handleKey(event: KeyboardEvent) {
+    const path = event.composedPath();
+    const inOverlay = path.includes(this);
+    const inNote = path.some((node) => node instanceof HTMLTextAreaElement && node.matches("[data-note]"));
+    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote });
+    if (!action) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.perform(action);
+  }
+
+  private perform(action: KeyAction) {
+    const manifest = this.manifest as Manifest;
+    const last = manifest.items.length - 1;
+    switch (action.type) {
+      case "toggle":
+        return this.setOpen(!this.isOpen);
+      case "close":
+        if (this.help) {
+          this.help = false;
+          return this.render();
+        }
+        if (this.saved.detail) return this.showDetail(false);
+        return this.setOpen(false);
+      case "next":
+        return this.go(Math.min(last, this.saved.current + 1), true);
+      case "prev":
+        return this.go(Math.max(0, this.saved.current - 1), true);
+      case "jump":
+        if (action.index > last) return;
+        this.go(action.index, true);
+        return this.showDetail(true);
+      case "details":
+        return this.showDetail(true);
+      case "vote":
+        return this.vote(action.vote);
+      case "submitNote":
+        return this.vote("fail");
+      case "leaveNote":
+        return this.focusCurrentRow();
+      case "setup":
+        return this.item.setup ? void this.runCommand(this.item.setup.id, "setup") : undefined;
+      case "action": {
+        const first = this.item.actions[0];
+        return first ? void this.runCommand(first.id, "action") : undefined;
+      }
+      case "open": {
+        const start = this.saved.vars[this.item.id]?.start || this.item.start;
+        return start ? this.navigate(start) : undefined;
+      }
+      case "copy":
+        return void this.results("copy");
+      case "save":
+        return void this.results("save");
+      case "help":
+        this.help = !this.help;
+        return this.render();
+    }
+  }
+
+  private offsetKey(source: string) {
+    return `${this.item.id}:${source}`;
+  }
+
+  private async markEvidence() {
+    for (const source of this.item.evidence) {
+      const response = await fetch(`${this.server}/evidence/${source}`);
+      const { offset } = (await response.json()) as { offset: number };
+      this.saved.offsets[this.offsetKey(source)] = offset;
+      this.evidence[source] = [];
+    }
+    this.persist();
+  }
+
+  private async refreshEvidence() {
+    if (!this.manifest || this.item.evidence.length === 0) return;
+    let changed = false;
+    for (const source of this.item.evidence) {
+      const offset = this.saved.offsets[this.offsetKey(source)];
+      if (offset === undefined) {
+        await this.markEvidence();
+        return;
+      }
+      const response = await fetch(`${this.server}/evidence/${source}?offset=${offset}`);
+      const { entries } = (await response.json()) as { entries: EvidenceEntry[] };
+      if (JSON.stringify(entries) !== JSON.stringify(this.evidence[source] ?? [])) {
+        this.evidence[source] = entries;
+        changed = true;
+      }
+    }
+    if (changed) this.renderEvidence();
+  }
+
+  private async runCommand(commandId: string, kind: "setup" | "action") {
+    if (this.busy) return;
+    this.busy = commandId;
+    this.error = "";
+    this.output = "";
+    this.render();
+    try {
+      const response = await fetch(`${this.server}/run/${this.item.id}/${commandId}`, { method: "POST" });
+      const result = (await response.json()) as { code: number; stdout: string; stderr: string; json?: { vars?: Vars; start?: string } };
+      if (result.code !== 0) {
+        this.error = `${commandId} failed:\n${(result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n")}`;
+      } else if (kind === "setup" && result.json?.vars) {
+        this.saved.vars[this.item.id] = { ...result.json.vars, start: result.json.start ?? "" };
+        await this.markEvidence();
+      } else {
+        this.output = result.stdout.trim().split("\n").slice(-3).join("\n");
+      }
+    } catch (error) {
+      this.error = (error as Error).message;
+    }
+    this.busy = "";
+    this.persist();
+    this.render();
+  }
+
+  private vote(vote: Vote) {
+    const manifest = this.manifest as Manifest;
+    const item = this.item;
+    const note = this.drafts[item.id] ?? currentVote(this.saved.records, item)?.note;
+    try {
+      this.saved.records = castVote(this.saved.records, item, vote, note, new Date());
+      this.popped = item.id;
+      delete this.drafts[item.id];
+      this.error = "";
+      this.persist();
+      if (this.saved.current < manifest.items.length - 1) this.go(this.saved.current + 1, true);
+      else this.render();
+    } catch (error) {
+      if (!(error instanceof NoteRequired)) throw error;
+      this.error = "Say what is wrong, then press ⌘↵ or Fail.";
+      this.saved.detail = true;
+      this.render();
+      this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.focus({ preventScroll: true });
+    }
+  }
+
+  private go(index: number, focus = false) {
+    this.saved.current = index;
+    this.output = "";
+    this.error = "";
+    this.evidence = {};
+    this.persist();
+    this.render();
+    if (focus) this.focusCurrentRow();
+    void this.refreshEvidence();
+  }
+
+  private navigate(href: string) {
+    this.saved.folded = true;
+    this.persist();
+    location.assign(href);
+  }
+
+  private async results(mode: "copy" | "save") {
+    const markdown = toMarkdown(this.manifest as Manifest, this.saved.records);
+    if (mode === "copy") {
+      await navigator.clipboard.writeText(markdown);
+      this.output = "Results copied as Markdown.";
+    } else {
+      const response = await fetch(`${this.server}/results`, { method: "POST", body: markdown });
+      const { file } = (await response.json()) as { file: string };
+      this.output = `Results saved to ${file}`;
+    }
+    this.render();
+  }
+
+  private onClick(event: Event) {
+    const target = (event.target as HTMLElement).closest<HTMLElement>("[data-do], a[data-nav]");
+    if (!target) return;
+    if (target.matches("a[data-nav]")) {
+      event.preventDefault();
+      this.navigate(target.getAttribute("href") ?? "/");
+      return;
+    }
+    const [action, value = ""] = (target.dataset.do ?? "").split(":");
+    if (action === "go") {
+      this.go(Number(value), true);
+      this.showDetail(true);
+    }
+    if (action === "back") this.showDetail(false);
+    if (action === "vote") this.vote(value as Vote);
+    if (action === "setup") void this.runCommand(value, "setup");
+    if (action === "action") void this.runCommand(value, "action");
+    if (action === "mark") void this.markEvidence().then(() => this.renderEvidence());
+    if (action === "copy") void this.results("copy");
+    if (action === "save") void this.results("save");
+    if (action === "help") this.perform({ type: "help" });
+  }
+
+  private renderEvidence() {
+    const panel = this.root.querySelector("[data-evidence]");
+    if (panel) panel.innerHTML = this.evidenceHtml();
+  }
+
+  private evidenceHtml(): string {
+    const manifest = this.manifest as Manifest;
+    return this.item.evidence
+      .map((source) => {
+        const entries = this.evidence[source] ?? [];
+        const label = manifest.evidence[source]?.label ?? source;
+        const rows = entries.length
+          ? entries
+              .map((entry) => {
+                const values = Object.values(entry.groups);
+                return `<li>${escapeHtml(values.length ? values.join("  ") : entry.text)}</li>`;
+              })
+              .join("")
+          : `<li class="waiting"><span class="pulse"></span>Waiting for the app</li>`;
+        return `<div class="source"><div class="source-head"><span>${escapeHtml(label)}</span><span class="count${entries.length ? " has" : ""}">${entries.length}</span></div><ul>${rows}</ul></div>`;
+      })
+      .join("");
+  }
+
+  private get wide() {
+    return matchMedia("(min-width: 768px)").matches;
+  }
+
+  private shell() {
+    const wide = this.wide;
+    const placement = wide
+      ? 'side="right" modal="false" close-on-outside-press="false" driver="pointer"'
+      : 'side="bottom" snap-points="0.55,0.94" modal-above="0.55"';
+    this.root.innerHTML = `
+      <ui-drawer ${placement} ${this.saved.folded ? "" : "default-open"} dismissible="false">
+        <ui-drawer-trigger><button class="launcher" data-launcher aria-keyshortcuts="Alt+V"></button></ui-drawer-trigger>
+        <ui-drawer-content class="${wide ? "side" : "sheet"}" ${this.saved.folded ? "hidden" : ""} initial-focus="none" final-focus="none">
+          ${wide ? "" : '<ui-drawer-handle><button aria-label="Resize the checklist"></button></ui-drawer-handle>'}
+          <div class="panel" data-panel></div>
+        </ui-drawer-content>
+      </ui-drawer>`;
+    const drawer = this.drawer as HTMLElement;
+    drawer.addEventListener("openchange", (event) => {
+      this.saved.folded = !(event as CustomEvent<{ value: boolean }>).detail.value;
+      this.persist();
+    });
+  }
+
+  private render() {
+    const manifest = this.manifest;
+    if (!manifest) return;
+    if (!this.drawer) this.shell();
+    const item = this.item;
+    const summary = summarize(manifest, this.saved.records);
+    const record = currentVote(this.saved.records, item);
+    const vars = this.saved.vars[item.id] ?? {};
+    const done = summary.passed + summary.failed + summary.skipped;
+    const prUrl = manifest.repo && item.pr ? `https://github.com/${manifest.repo}/pull/${item.pr}` : "";
+    const start = vars.start || item.start;
+    const note = this.drafts[item.id] ?? record?.note ?? "";
+    const focusedRow = this.root.activeElement?.getAttribute("data-row");
+    const detailFocused = Boolean(this.root.activeElement?.hasAttribute("data-detail"));
+
+    const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
+    const allDone = done === summary.total;
+    launcher.className = `launcher ${summary.status}${allDone ? " done" : ""}`;
+    launcher.title = "Verso checklist (⌥V)";
+    launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
+      allDone ? (summary.failed ? ICONS.fail : ICONS.pass) : ICONS.mark
+    }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span></span><span class="launcher-label">Verso ${kbd("⌥")}${kbd("V")}</span>`;
+    launcher.setAttribute("aria-label", `Verso checklist, ${done} of ${summary.total} checked. Alt V.`);
+
+    const segments = manifest.items
+      .map((entry) => `<span class="seg ${currentVote(this.saved.records, entry)?.vote ?? "open"}"></span>`)
+      .join("");
+
+    const now = new Date();
+    const rows = manifest.items
+      .map((entry, index) => {
+        const entryRecord = currentVote(this.saved.records, entry);
+        const vote = entryRecord?.vote ?? "open";
+        const selected = index === this.saved.current;
+        const failNote = vote === "fail" && entryRecord?.note ? `<span class="row-note">${escapeHtml(entryRecord.note)}</span>` : "";
+        return `<li>
+          <button class="row ${vote}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}" aria-label="${escapeHtml(entry.title)}. ${VOTE_LABEL[vote]}.">
+            <span class="status ${vote}">${ICONS[vote]}</span>
+            <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span>${failNote}</span>
+            ${entryRecord ? `<span class="row-when">${ago(entryRecord.at, now)}</span>` : entry.pr ? `<span class="row-meta">#${entry.pr}</span>` : ""}
+            ${index < 9 ? kbd(String(index + 1)) : ""}
+          </button>
+        </li>`;
+      })
+      .join("");
+    this.popped = "";
+
+    const verdict = record
+      ? `<div class="verdict ${record.vote}"><span class="status ${record.vote}">${ICONS[record.vote]}</span><span class="verdict-text"><span><strong>${VOTE_LABEL[record.vote]}</strong> · ${ago(record.at, now)}</span>${
+          record.note ? `<span class="verdict-note">${escapeHtml(record.note)}</span>` : ""
+        }</span></div>`
+      : "";
+
+    const finished = done === summary.total
+      ? `<div class="finished ${summary.failed ? "fail" : "pass"}">
+          <span class="status ${summary.failed ? "fail" : "pass"}">${summary.failed ? ICONS.fail : ICONS.pass}</span>
+          <span class="finished-text"><strong>${summary.failed ? `Release blocked: ${summary.failed} failed` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
+          <button class="btn primary" data-do="save">Save results ${kbd("E")}</button>
+        </div>`
+      : "";
+
+    const setupBlock = item.setup
+      ? `<div class="start ${vars.start ? "ready" : ""}">
+          <div class="start-text">
+            <span class="start-title">${vars.start ? "Start state ready" : "Needs a start state"}</span>
+            <span class="start-sub">${vars.start ? escapeHtml(vars.brand ?? vars.start) : escapeHtml(item.setup.label)}</span>
+          </div>
+          ${vars.start ? `<a class="btn ghost" href="${escapeHtml(vars.start)}" data-nav>Open ${kbd("O")}</a>` : ""}
+          <button class="btn ${vars.start ? "ghost" : "primary"}" data-do="setup:${item.setup.id}" ${this.busy ? "disabled" : ""}>
+            ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : vars.start ? `Recreate ${kbd("R")}` : `Create ${kbd("R")}`}
+          </button>
+        </div>`
+      : start
+        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(start)}</span></div><a class="btn ghost" href="${escapeHtml(start)}" data-nav>Open ${kbd("O")}</a></div>`
+        : "";
+
+    const actions = item.actions
+      .map(
+        (action, index) =>
+          `<button class="btn ghost" data-do="action:${action.id}" ${this.busy ? "disabled" : ""}>${this.busy === action.id ? '<span class="spinner"></span>Running' : escapeHtml(action.label)} ${index === 0 ? kbd("A") : ""}</button>`,
+      )
+      .join("");
+
+    const helpRows = SHORTCUTS.map(
+      ([keys, label]) => `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
+    ).join("");
+
+    const helpView = `<section class="help" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
+
+    const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
+      <footer class="foot list-foot">
+        <span>${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check</span>
+        <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
+      </footer>
+      ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
+
+    const detailView = `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
+        <div class="meta">
+          <button class="back" data-do="back" aria-label="Back to all checks (Escape)">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}</button>
+          ${item.tags.map((tag) => `<span class="tag ${escapeHtml(tag)}">${escapeHtml(tag)}</span>`).join("")}
+          ${prUrl ? `<a class="pr" href="${prUrl}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
+        </div>
+        <h2 class="item-title">${escapeHtml(item.title)}</h2>
+        ${verdict}
+        <code class="id">${escapeHtml(item.id)}</code>
+        ${setupBlock}
+        <h3 class="label">Steps</h3>
+        <ol class="steps">${item.steps.map((step) => `<li><span>${fill(step, vars)}</span></li>`).join("")}</ol>
+        <h3 class="label">Expected</h3>
+        <div class="expect">${fill(item.expect, vars)}</div>
+        ${
+          item.evidence.length
+            ? `<div class="label-row"><h3 class="label">What happened</h3><button class="link" data-do="mark">Clear</button></div><div class="evidence" data-evidence>${this.evidenceHtml()}</div>`
+            : ""
+        }
+        ${actions ? `<div class="actions">${actions}</div>` : ""}
+        ${this.output ? `<p class="toast" role="status">${escapeHtml(this.output)}</p>` : ""}
+      </section>
+      <footer class="dock">
+        ${this.error ? `<p class="error" role="alert">${escapeHtml(this.error)}</p>` : ""}
+        <label class="note"><span class="sr">Note</span><textarea data-note rows="1" placeholder="${record?.vote === "fail" ? "" : "Note, needed to fail"}">${escapeHtml(note)}</textarea></label>
+        <div class="votes" role="group" aria-label="Verdict">
+          <button class="vote pass${record?.vote === "pass" ? " chosen" : ""}" data-do="vote:pass" aria-pressed="${record?.vote === "pass"}">${ICONS.pass}Pass ${kbd("P")}</button>
+          <button class="vote fail${record?.vote === "fail" ? " chosen" : ""}" data-do="vote:fail" aria-pressed="${record?.vote === "fail"}">${ICONS.fail}Fail ${kbd("F")}</button>
+          <button class="vote skip${record?.vote === "skip" ? " chosen" : ""}" data-do="vote:skip" aria-pressed="${record?.vote === "skip"}" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip ${kbd("S")}</button>
+        </div>
+        <div class="foot">
+          <span>${skipBlocks(item) ? "A skip here blocks the release" : `${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list`}</span>
+          <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
+        </div>
+      </footer>`;
+
+    (this.root.querySelector("[data-panel]") as HTMLElement).innerHTML = `
+      <header class="top">
+        <span class="brand">${ICONS.mark}</span>
+        <div class="heading">
+          <ui-drawer-title class="title">${escapeHtml(manifest.title)}</ui-drawer-title>
+          <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}</ui-drawer-description>
+        </div>
+        <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${kbd("?")}</button>
+        <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
+      </header>
+      <div class="segments" aria-hidden="true">${segments}</div>
+      ${this.help ? helpView : this.saved.detail ? detailView : listView}`;
+    if ((focusedRow !== null && focusedRow !== undefined) || detailFocused) this.focusCurrentRow();
+  }
+}
+
+export function mount(server: string) {
+  if (!hostAllowed(location.hostname)) return;
+  if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
+  if (document.querySelector("verso-overlay")) return;
+  const element = document.createElement("verso-overlay");
+  element.setAttribute("server", server);
+  document.body.append(element);
+}

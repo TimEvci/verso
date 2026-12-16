@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "ask": [
+      "Bash(npm publish*)",
+      "Bash(pnpm publish*)",
+      "Bash(gh repo edit *--visibility*)"
+    ]
+  }
+}

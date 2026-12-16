@@ -1,0 +1,26 @@
+{
+  "name": "@tevci/verso",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ui-sdk/core": "^0.1.0-beta.25",
+    "@ui-sdk/web": "^0.1.0-beta.25"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "happy-dom": "^21.0.4",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
+  },
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --loader:.css=text --minify --outfile=dist/verso.js",
+    "typecheck": "tsc",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test && npm run build && python3 .agents/verify-skills.py",
+    "serve": "tsx src/serve.ts"
+  }
+}

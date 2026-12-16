@@ -1,0 +1,9 @@
+{
+  "source": "f20bb4400d4e415629d4c9454f91fe9a28dc2ada",
+  "skills": {
+    "critical-paths": "fbd55f85cd519f2e",
+    "file-issue": "c7789a5f435e3268",
+    "file-pr": "8a16f430e5ac6d03",
+    "testing": "0c55c46564686515"
+  }
+}

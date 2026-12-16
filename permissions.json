@@ -1,0 +1,6 @@
+{
+  "ask": [
+    {"why": "Publishing to npm is the owner's choice. The package stays private.", "claude": ["Bash(npm publish*)", "Bash(pnpm publish*)"], "codex": [["npm", "publish"], ["pnpm", "publish"]]},
+    {"why": "Making the repo public is the owner's choice.", "claude": ["Bash(gh repo edit *--visibility*)"], "codex": [["gh", "repo", "edit"]]}
+  ]
+}

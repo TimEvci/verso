@@ -1,0 +1,58 @@
+import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { stringify } from "yaml";
+import { createVersoServer } from "../src/serve";
+import { raw } from "./fixtures";
+
+const dir = mkdtempSync(path.join(tmpdir(), "verso-"));
+const log = path.join(dir, "app.log");
+const server = createVersoServer({ manifestFile: path.join(dir, "checklist.yaml"), resultsDir: path.join(dir, "results") });
+let base = "";
+const app = "http://127.0.0.1:3000";
+
+beforeAll(async () => {
+  writeFileSync(path.join(dir, "checklist.yaml"), stringify(raw));
+  writeFileSync(log, "boot\n");
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(() => server.close());
+
+describe("the Verso companion server", () => {
+  it("serves the manifest without the commands it runs", async () => {
+    const manifest = await (await fetch(`${base}/manifest.json`)).json();
+    expect(manifest.items[0].setup).toEqual({ id: "setup", label: "Create the start state" });
+    expect(JSON.stringify(manifest)).not.toContain("echo");
+  });
+
+  it("shows only evidence written after the mark", async () => {
+    const { offset } = await (await fetch(`${base}/evidence/emails`)).json();
+    appendFileSync(log, '{"message":"📧 Sending Email to: alice"}\nnoise\n{"message":"📧 Sending Email to: bob"}\n');
+    const { entries } = await (await fetch(`${base}/evidence/emails?offset=${offset}`)).json();
+    expect(entries.map((e: { groups: { to: string } }) => e.groups.to)).toEqual(["alice", "bob"]);
+  });
+
+  it("runs a declared command for the app's origin", async () => {
+    const response = await fetch(`${base}/run/invoices.recipients.send/setup`, { method: "POST", headers: { origin: app } });
+    expect(response.status).toBe(200);
+    expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
+  });
+
+  it("refuses a command from another origin", async () => {
+    const response = await fetch(`${base}/run/invoices.recipients.send/resend`, { method: "POST", headers: { origin: "https://evil.test" } });
+    expect(response.status).toBe(403);
+  });
+
+  it("refuses a command the manifest does not declare", async () => {
+    const response = await fetch(`${base}/run/invoices.recipients.send/rm`, { method: "POST", headers: { origin: app } });
+    expect(response.status).toBe(404);
+  });
+
+  it("saves the results file", async () => {
+    const response = await fetch(`${base}/results`, { method: "POST", headers: { origin: app }, body: "## App v1\n" });
+    expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
+  });
+});
