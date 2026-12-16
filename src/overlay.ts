@@ -103,7 +103,8 @@ export class VersoOverlay extends HTMLElement {
   private error = "";
   private help = false;
   private popped = "";
-  private poll?: ReturnType<typeof setInterval>;
+  private evidenceStream?: EventSource;
+  private streamToken = 0;
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
 
@@ -121,6 +122,7 @@ export class VersoOverlay extends HTMLElement {
     this.root.adoptedStyleSheets = [sheet];
     const response = await fetch(`${this.server}/manifest.json`);
     const manifest = (await response.json()) as Manifest;
+    if (!this.isConnected) return;
     if (new URL(manifest.app).origin !== location.origin) {
       console.warn(`verso: this checklist is for ${manifest.app}, not ${location.origin}`);
       return;
@@ -135,12 +137,11 @@ export class VersoOverlay extends HTMLElement {
       if (target.matches("textarea[data-note]")) this.drafts[this.item.id] = (target as HTMLTextAreaElement).value;
     });
     document.addEventListener("keydown", this.onKey, true);
-    this.poll = setInterval(() => this.refreshEvidence(), 2000);
-    await this.refreshEvidence();
+    await this.connectEvidence();
   }
 
   disconnectedCallback() {
-    clearInterval(this.poll);
+    this.closeEvidenceStream();
     document.removeEventListener("keydown", this.onKey, true);
   }
 
@@ -249,33 +250,68 @@ export class VersoOverlay extends HTMLElement {
     return `${this.item.id}:${source}`;
   }
 
-  private async markEvidence() {
+  private closeEvidenceStream() {
+    this.streamToken++;
+    this.evidenceStream?.close();
+    this.evidenceStream = undefined;
+  }
+
+  private async fetchMarkOffsets(token: number) {
     for (const source of this.item.evidence) {
       const response = await fetch(`${this.server}/evidence/${source}`);
+      if (token !== this.streamToken) return false;
       const { offset } = (await response.json()) as { offset: number };
+      if (token !== this.streamToken) return false;
       this.saved.offsets[this.offsetKey(source)] = offset;
       this.evidence[source] = [];
     }
     this.persist();
+    return true;
   }
 
-  private async refreshEvidence() {
+  private async markEvidence() {
+    this.closeEvidenceStream();
     if (!this.manifest || this.item.evidence.length === 0) return;
-    let changed = false;
+    const token = this.streamToken;
+    if (!(await this.fetchMarkOffsets(token))) return;
+    this.renderEvidence();
+    await this.connectEvidence();
+  }
+
+  private async connectEvidence() {
+    this.closeEvidenceStream();
+    if (!this.manifest || this.item.evidence.length === 0) return;
+    const token = this.streamToken;
+    const missingOffset = this.item.evidence.some((source) => this.saved.offsets[this.offsetKey(source)] === undefined);
+    if (missingOffset && !(await this.fetchMarkOffsets(token))) return;
+    if (token !== this.streamToken || !this.isConnected) return;
+
+    const params = new URLSearchParams();
     for (const source of this.item.evidence) {
-      const offset = this.saved.offsets[this.offsetKey(source)];
-      if (offset === undefined) {
-        await this.markEvidence();
-        return;
-      }
-      const response = await fetch(`${this.server}/evidence/${source}?offset=${offset}`);
-      const { entries } = (await response.json()) as { entries: EvidenceEntry[] };
-      if (JSON.stringify(entries) !== JSON.stringify(this.evidence[source] ?? [])) {
-        this.evidence[source] = entries;
-        changed = true;
-      }
+      params.append("source", `${source}:${this.saved.offsets[this.offsetKey(source)] ?? 0}`);
     }
-    if (changed) this.renderEvidence();
+    const stream = new EventSource(`${this.server}/evidence/stream?${params.toString()}`);
+    this.evidenceStream = stream;
+
+    stream.addEventListener("snapshot", (event) => {
+      if (this.evidenceStream !== stream) return;
+      const { source, entries } = JSON.parse((event as MessageEvent).data) as { source: string; entries: EvidenceEntry[] };
+      this.evidence[source] = entries;
+      this.renderEvidence();
+    });
+    stream.addEventListener("append", (event) => {
+      if (this.evidenceStream !== stream) return;
+      const { source, entries } = JSON.parse((event as MessageEvent).data) as { source: string; entries: EvidenceEntry[] };
+      if (entries.length === 0) return;
+      this.evidence[source] = [...(this.evidence[source] ?? []), ...entries];
+      this.renderEvidence();
+    });
+    stream.addEventListener("reset", (event) => {
+      if (this.evidenceStream !== stream) return;
+      const { source, entries } = JSON.parse((event as MessageEvent).data) as { source: string; entries: EvidenceEntry[] };
+      this.evidence[source] = entries;
+      this.renderEvidence();
+    });
   }
 
   private async runCommand(commandId: string, kind: "setup" | "action") {
@@ -332,7 +368,7 @@ export class VersoOverlay extends HTMLElement {
     this.persist();
     this.render();
     if (focus) this.focusCurrentRow();
-    void this.refreshEvidence();
+    void this.connectEvidence();
   }
 
   private navigate(href: string) {
@@ -371,7 +407,7 @@ export class VersoOverlay extends HTMLElement {
     if (action === "vote") this.vote(value as Vote);
     if (action === "setup") void this.runCommand(value, "setup");
     if (action === "action") void this.runCommand(value, "action");
-    if (action === "mark") void this.markEvidence().then(() => this.renderEvidence());
+    if (action === "mark") void this.markEvidence();
     if (action === "copy") void this.results("copy");
     if (action === "save") void this.results("save");
     if (action === "help") this.perform({ type: "help" });
