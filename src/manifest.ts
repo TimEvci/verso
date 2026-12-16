@@ -132,9 +132,15 @@ export function parseManifest(value: unknown, hash: (input: string) => string): 
     if (ids.has(id)) throw new ManifestError(`manifest: item id "${id}" appears twice`);
     ids.add(id);
   }
+  const id = text(value, "id", "manifest");
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(id) || id.includes("..")) {
+    throw new ManifestError(
+      `manifest: id "${id}" must be a single-segment identifier (letters, digits, ".", "_", "-") without ".."`,
+    );
+  }
   return {
     version: 1,
-    id: text(value, "id", "manifest"),
+    id,
     title: text(value, "title", "manifest"),
     repo: optionalText(value, "repo", "manifest"),
     app: text(value, "app", "manifest"),
