@@ -9,7 +9,7 @@ export const overlayCss = `
   --border-2: #d8d9dd;
   --text: #1c1d21;
   --text-2: #5b5f67;
-  --text-3: #8a8e96;
+  --text-3: #676b73;
   --control: #ffffff;
   --control-edge: #d3d5da;
   --control-strong: #b9bcc3;
@@ -18,7 +18,7 @@ export const overlayCss = `
   --focus: #8a8e96;
   --soft: #eff0f2;
   --pass: #2f9e6a;
-  --fail: #d9534f;
+  --fail: #c23834;
   --skip: #8b93a1;
   --ring-track: #e6e8ec;
   --on-status: #ffffff;
@@ -39,7 +39,7 @@ export const overlayCss = `
     --border-2: #383a40;
     --text: #ecedef;
     --text-2: #a4a8b0;
-    --text-3: #727680;
+    --text-3: #9094a0;
     --control: #24262b;
     --control-edge: #34373e;
     --control-strong: #4a4e57;
