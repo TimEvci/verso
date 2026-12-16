@@ -521,11 +521,20 @@ describe("the overlay", () => {
   it("adapts launcher, Help view, and fail validation copy for macOS, Windows/Linux, and touch", async () => {
     // Windows/Linux
     const win = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Win32" });
+    expect(win.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("aria-label")).toBe(false);
     expect(win.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist (Alt+V)");
     expect(win.root.querySelector(".launcher-label")?.textContent).toBe("Verso checklist AltV");
     win.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
     expect(win.root.querySelector(".help")?.textContent).toContain("AltV");
     expect(win.root.querySelector(".help")?.textContent).toContain("CtrlEnter");
+    // Toggling single-key shortcuts off filters platform-formatted shortcuts and updates hint copy
+    win.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')?.click();
+    const filteredHelp = win.root.querySelector(".help")?.textContent ?? "";
+    expect(filteredHelp).toContain("AltV");
+    expect(filteredHelp).toContain("CtrlEnter");
+    expect(filteredHelp).toContain("Enter");
+    expect(filteredHelp).not.toContain("Next check");
+    win.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')?.click();
     win.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
     win.root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
     win.root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
@@ -546,10 +555,16 @@ describe("the overlay", () => {
 
     // Touch (coarse pointer)
     const touch = await mountResponsiveOverlay({ wide: false, coarse: true, platform: "iPhone" });
+    expect(touch.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("aria-label")).toBe(false);
     expect(touch.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist");
     expect(touch.root.querySelector(".launcher-label")?.textContent).toBe("Verso checklist");
     touch.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
-    const touchHelp = touch.root.querySelector(".help")?.textContent ?? "";
+    const touchHelpEl = touch.root.querySelector<HTMLElement>("section.help[data-help]");
+    expect(touchHelpEl).not.toBeNull();
+    expect(touchHelpEl?.getAttribute("tabindex")).toBe("0");
+    expect(touchHelpEl?.getAttribute("aria-label")).toBe("Touch guide");
+    expect(touch.root.activeElement).toBe(touchHelpEl);
+    const touchHelp = touchHelpEl?.textContent ?? "";
     expect(touchHelp).toContain("Reviewing on touch");
     expect(touchHelp).not.toMatch(/[⌥⌘↵]/);
     touch.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
