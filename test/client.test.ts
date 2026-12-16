@@ -9,7 +9,13 @@ describe("the companion client", () => {
   it("parses manifest responses and surfaces HTTP 500 error payloads", async () => {
     const okClient = createClient(
       "http://127.0.0.1:4870",
-      mockFetch(() => new Response(JSON.stringify({ version: 1, id: "a", title: "A", app: "http://127.0.0.1:3000", evidence: {}, items: [] }), { status: 200 })),
+      mockFetch(
+        () =>
+          new Response(
+            JSON.stringify({ version: 1, id: "a", title: "A", app: "http://127.0.0.1:3000", evidence: {}, items: [] }),
+            { status: 200 },
+          ),
+      ),
     );
     const ok = await okClient.fetchManifest();
     expect(ok.ok).toBe(true);
@@ -36,7 +42,9 @@ describe("the companion client", () => {
   it("handles HTTP 403/404 { error } payloads and timeouts in runCommand without TypeError", async () => {
     const forbidden = createClient(
       "http://127.0.0.1:4870",
-      mockFetch(() => new Response(JSON.stringify({ error: "Only http://127.0.0.1:3000 may run commands" }), { status: 403 })),
+      mockFetch(
+        () => new Response(JSON.stringify({ error: "Only http://127.0.0.1:3000 may run commands" }), { status: 403 }),
+      ),
     );
     expect(await forbidden.runCommand("a.b", "setup")).toEqual({
       ok: false,
@@ -59,7 +67,13 @@ describe("the companion client", () => {
       mockFetch(
         () =>
           new Response(
-            JSON.stringify({ code: null, stdout: "", stderr: "", timedOut: true, error: "Command timed out after 180s" }),
+            JSON.stringify({
+              code: null,
+              stdout: "",
+              stderr: "",
+              timedOut: true,
+              error: "Command timed out after 180s",
+            }),
             { status: 500 },
           ),
       ),
@@ -85,7 +99,9 @@ describe("the companion client", () => {
 
     const forbidden = createClient(
       "http://127.0.0.1:4870",
-      mockFetch(() => new Response(JSON.stringify({ error: "Only http://127.0.0.1:3000 may run commands" }), { status: 403 })),
+      mockFetch(
+        () => new Response(JSON.stringify({ error: "Only http://127.0.0.1:3000 may run commands" }), { status: 403 }),
+      ),
     );
     expect(await forbidden.saveResults("# Report")).toEqual({
       ok: false,

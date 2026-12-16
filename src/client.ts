@@ -11,6 +11,7 @@ export interface EvidenceEntry {
 export interface EvidenceResponse {
   offset: number;
   entries: EvidenceEntry[];
+  reset?: boolean;
 }
 
 export interface CommandJson {
@@ -31,9 +32,7 @@ export interface SaveResultsResponse {
   file: string;
 }
 
-export type ClientResult<T> =
-  | { ok: true; data: T }
-  | { ok: false; error: string; status?: number; timedOut?: boolean };
+export type ClientResult<T> = { ok: true; data: T } | { ok: false; error: string; status?: number; timedOut?: boolean };
 
 export interface CompanionClient {
   fetchManifest(): Promise<ClientResult<Manifest>>;
@@ -64,7 +63,9 @@ async function requestJson(
   fetchImpl: typeof fetch,
   url: string,
   init?: RequestInit,
-): Promise<{ ok: true; status: number; statusText: string; payload: unknown; rawText: string } | { ok: false; error: string }> {
+): Promise<
+  { ok: true; status: number; statusText: string; payload: unknown; rawText: string } | { ok: false; error: string }
+> {
   let response: Response;
   try {
     response = await fetchImpl(url, init);
@@ -88,7 +89,10 @@ async function requestJson(
   return { ok: true, status: response.status, statusText: response.statusText, payload, rawText };
 }
 
-export function createClient(server: string, fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args)): CompanionClient {
+export function createClient(
+  server: string,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): CompanionClient {
   const base = server.replace(/\/+$/, "");
 
   return {
@@ -96,7 +100,11 @@ export function createClient(server: string, fetchImpl: typeof fetch = (...args)
       const res = await requestJson(fetchImpl, `${base}/manifest.json`);
       if (!res.ok) return res;
       if (res.status < 200 || res.status >= 300) {
-        return { ok: false, status: res.status, error: formatHttpError(res.status, res.statusText, res.payload, res.rawText) };
+        return {
+          ok: false,
+          status: res.status,
+          error: formatHttpError(res.status, res.statusText, res.payload, res.rawText),
+        };
       }
       if (!isRecord(res.payload) || !Array.isArray(res.payload.items) || typeof res.payload.app !== "string") {
         return { ok: false, status: res.status, error: "Invalid manifest response from companion server" };
@@ -109,7 +117,11 @@ export function createClient(server: string, fetchImpl: typeof fetch = (...args)
       const res = await requestJson(fetchImpl, `${base}/evidence/${encodeURIComponent(source)}${query}`);
       if (!res.ok) return res;
       if (res.status < 200 || res.status >= 300) {
-        return { ok: false, status: res.status, error: formatHttpError(res.status, res.statusText, res.payload, res.rawText) };
+        return {
+          ok: false,
+          status: res.status,
+          error: formatHttpError(res.status, res.statusText, res.payload, res.rawText),
+        };
       }
       if (!isRecord(res.payload) || typeof res.payload.offset !== "number" || !Array.isArray(res.payload.entries)) {
         return { ok: false, status: res.status, error: "Invalid evidence response from companion server" };
@@ -151,7 +163,11 @@ export function createClient(server: string, fetchImpl: typeof fetch = (...args)
         if (payload && "code" in payload) {
           return { ok: false, status: res.status, error: `${commandId} failed (exit ${payload.code ?? "unknown"})` };
         }
-        return { ok: false, status: res.status, error: formatHttpError(res.status, res.statusText, res.payload, res.rawText) };
+        return {
+          ok: false,
+          status: res.status,
+          error: formatHttpError(res.status, res.statusText, res.payload, res.rawText),
+        };
       }
 
       if (!payload) {
@@ -180,7 +196,11 @@ export function createClient(server: string, fetchImpl: typeof fetch = (...args)
       const res = await requestJson(fetchImpl, `${base}/results`, { method: "POST", body: markdown });
       if (!res.ok) return res;
       if (res.status < 200 || res.status >= 300) {
-        return { ok: false, status: res.status, error: formatHttpError(res.status, res.statusText, res.payload, res.rawText) };
+        return {
+          ok: false,
+          status: res.status,
+          error: formatHttpError(res.status, res.statusText, res.payload, res.rawText),
+        };
       }
       if (!isRecord(res.payload) || typeof res.payload.file !== "string" || !res.payload.file.trim()) {
         return { ok: false, status: res.status, error: "Companion server did not return a saved file path" };
