@@ -147,6 +147,31 @@ const VOTE_LABEL: { [vote in Vote | "open"]: string } = {
 
 const kbd = (keys: string) => `<kbd>${escapeHtml(keys)}</kbd>`;
 
+export const PREFS_KEY = "verso:prefs";
+
+export interface Prefs {
+  singleKeyShortcuts: boolean;
+}
+
+export function loadPrefs(): Prefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Prefs>;
+      if (typeof parsed.singleKeyShortcuts === "boolean") {
+        return { singleKeyShortcuts: parsed.singleKeyShortcuts };
+      }
+    }
+  } catch {}
+  return { singleKeyShortcuts: true };
+}
+
+export function savePrefs(prefs: Prefs): void {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {}
+}
+
 function storageKey(manifest: Manifest) {
   return `verso:${manifest.id}`;
 }
@@ -162,6 +187,7 @@ function load(manifest: Manifest): Saved {
 export class VersoOverlay extends HTMLElement {
   private manifest?: Manifest;
   private saved!: Saved;
+  private prefs: Prefs = loadPrefs();
   private evidence: { [key: string]: EvidenceEntry[] } = {};
   private cursors: { [key: string]: number } = {};
   private evidenceGen = 0;
@@ -197,6 +223,7 @@ export class VersoOverlay extends HTMLElement {
       return;
     }
     this.manifest = manifest;
+    this.prefs = loadPrefs();
     this.saved = load(manifest);
     this.saved.current = Math.min(this.saved.current, manifest.items.length - 1);
     this.render();
@@ -335,7 +362,15 @@ export class VersoOverlay extends HTMLElement {
       (node) => node instanceof HTMLElement && node.matches("button:not([data-row]), a[href]"),
     );
     const inList = !this.saved.detail && !this.help;
-    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote, inList, onControl, inHelp: this.help });
+    const action = keyAction(event, {
+      open: this.isOpen,
+      inOverlay,
+      inNote,
+      inList,
+      onControl,
+      inHelp: this.help,
+      singleKeyShortcuts: this.prefs.singleKeyShortcuts,
+    });
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -562,6 +597,12 @@ export class VersoOverlay extends HTMLElement {
     if (action === "copy") void this.results("copy");
     if (action === "save") void this.results("save");
     if (action === "help") this.perform({ type: "help" });
+    if (action === "toggle-single-keys") {
+      this.prefs = { ...this.prefs, singleKeyShortcuts: !this.prefs.singleKeyShortcuts };
+      savePrefs(this.prefs);
+      this.render();
+      this.root.querySelector<HTMLElement>('[data-do="toggle-single-keys"]')?.focus({ preventScroll: true });
+    }
   }
 
   private renderEvidence() {
@@ -638,6 +679,8 @@ export class VersoOverlay extends HTMLElement {
       sameView && mode === "detail" ? (panel.querySelector<HTMLElement>(".detail")?.scrollTop ?? 0) : 0;
     const listScroll = sameView && mode === "list" ? (panel.querySelector<HTMLElement>(".list")?.scrollTop ?? 0) : 0;
     const focusTarget = this.captureFocus(panel);
+    const singleKeys = this.prefs.singleKeyShortcuts;
+    const singleKbd = (keys: string) => (singleKeys ? ` ${kbd(keys)}` : "");
 
     const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
     const allDone = done === summary.total;
@@ -679,7 +722,7 @@ export class VersoOverlay extends HTMLElement {
             <span class="status ${vote}${blockedSkip ? " blocked" : ""}">${ICONS[vote]}</span>
             <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span>${rowNote}</span>
             ${entryRecord ? `<span class="row-when">${ago(entryRecord.at, now)}</span>` : entry.pr ? `<span class="row-meta">#${entry.pr}</span>` : ""}
-            ${index < 9 ? kbd(String(index + 1)) : ""}
+            ${singleKeys && index < 9 ? kbd(String(index + 1)) : ""}
           </button>
         </li>`;
       })
@@ -704,7 +747,7 @@ export class VersoOverlay extends HTMLElement {
       ? `<div class="finished ${blocked ? "fail" : "pass"}">
           <span class="status ${blocked ? "fail" : "pass"}">${blocked ? ICONS.fail : ICONS.pass}</span>
           <span class="finished-text"><strong>${blocked ? `Release blocked: ${blockReasons.join(", ")}` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
-          <button class="btn primary" data-do="save">Save results ${kbd("E")}</button>
+          <button class="btn primary" data-do="save">Save results${singleKbd("E")}</button>
         </div>`
       : "";
 
@@ -714,33 +757,51 @@ export class VersoOverlay extends HTMLElement {
             <span class="start-title">${vars.start ? "Start state ready" : "Needs a start state"}</span>
             <span class="start-sub">${vars.start ? escapeHtml(vars.brand ?? vars.start) : escapeHtml(item.setup.label)}</span>
           </div>
-          ${safeVarsStart ? `<a class="btn ghost" href="${escapeHtml(safeVarsStart)}" data-nav>Open ${kbd("O")}</a>` : ""}
+          ${safeVarsStart ? `<a class="btn ghost" href="${escapeHtml(safeVarsStart)}" data-nav>Open${singleKbd("O")}</a>` : ""}
           <button class="btn ${vars.start ? "ghost" : "primary"}" data-do="setup:${escapeHtml(item.setup.id)}" ${this.busy ? "disabled" : ""}>
-            ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : vars.start ? `Recreate ${kbd("R")}` : `Create ${kbd("R")}`}
+            ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : vars.start ? `Recreate${singleKbd("R")}` : `Create${singleKbd("R")}`}
           </button>
         </div>`
       : safeStart
-        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(safeStart)}</span></div><a class="btn ghost" href="${escapeHtml(safeStart)}" data-nav>Open ${kbd("O")}</a></div>`
+        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(safeStart)}</span></div><a class="btn ghost" href="${escapeHtml(safeStart)}" data-nav>Open${singleKbd("O")}</a></div>`
         : "";
 
     const actions = item.actions
       .map(
         (action, index) =>
-          `<button class="btn ghost" data-do="action:${escapeHtml(action.id)}" ${this.busy ? "disabled" : ""}>${this.busy === action.id ? '<span class="spinner"></span>Running' : escapeHtml(action.label)} ${index === 0 ? kbd("A") : ""}</button>`,
+          `<button class="btn ghost" data-do="action:${escapeHtml(action.id)}" ${this.busy ? "disabled" : ""}>${this.busy === action.id ? '<span class="spinner"></span>Running' : escapeHtml(action.label)}${index === 0 ? singleKbd("A") : ""}</button>`,
       )
       .join("");
 
-    const helpRows = SHORTCUTS.map(
-      ([keys, label]) =>
-        `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
-    ).join("");
+    const visibleShortcuts = singleKeys ? SHORTCUTS : SHORTCUTS.filter(([, , singleKey]) => !singleKey);
+    const helpRows = visibleShortcuts
+      .map(
+        ([keys, label]) =>
+          `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
+      )
+      .join("");
 
-    const helpView = `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
+    const helpHint = singleKeys
+      ? `Shortcuts work while focus is in the panel. <span class="keys">${kbd("⌥")}${kbd("V")}</span> works everywhere.`
+      : `Single-key shortcuts are off. Arrow keys, ${kbd("↵")}, ${kbd("Esc")}, <span class="keys">${kbd("⌘")}${kbd("↵")}</span>, and <span class="keys">${kbd("⌥")}${kbd("V")}</span> still work.`;
+
+    const helpView = `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts">
+      <div class="help-setting">
+        <div class="help-setting-text">
+          <span id="verso-single-keys-label" class="help-setting-title">Single-key shortcuts</span>
+          <span id="verso-single-keys-desc" class="help-setting-desc">Use single letters and numbers while focus is in the panel</span>
+        </div>
+        <button type="button" role="switch" class="switch" data-do="toggle-single-keys" aria-checked="${singleKeys}" aria-labelledby="verso-single-keys-label" aria-describedby="verso-single-keys-desc"><span class="switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <h3>Keyboard</h3>
+      <ul>${helpRows}</ul>
+      <p class="hint">${helpHint}</p>
+    </section>`;
 
     const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
       <footer class="foot list-foot">
-        <span class="foot-hint">${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check</span>
-        <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
+        <span class="foot-hint">${singleKeys ? `${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check` : `${kbd("↵")} to open a check`}</span>
+        <span class="foot-actions"><button class="link" data-do="copy">Copy${singleKbd("C")}</button><button class="link" data-do="save">Save${singleKbd("E")}</button></span>
       </footer>
       ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
 
@@ -770,17 +831,17 @@ export class VersoOverlay extends HTMLElement {
         ${this.error ? `<p class="error" role="alert">${escapeHtml(this.error)}</p>` : ""}
         <label class="note"><span class="sr">Note</span><textarea data-note rows="1" placeholder="${record?.vote === "fail" ? "" : "Note, needed to fail"}">${escapeHtml(note)}</textarea></label>
         <div class="votes" role="group" aria-label="Verdict">
-          <button class="vote pass${record?.vote === "pass" ? " chosen" : ""}" data-do="vote:pass" aria-pressed="${record?.vote === "pass"}">${ICONS.pass}Pass ${kbd("P")}</button>
-          <button class="vote fail${record?.vote === "fail" ? " chosen" : ""}" data-do="vote:fail" aria-pressed="${record?.vote === "fail"}">${ICONS.fail}Fail ${kbd("F")}</button>
-          <button class="vote skip${record?.vote === "skip" ? " chosen" : ""}" data-do="vote:skip" aria-pressed="${record?.vote === "skip"}" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip ${kbd("S")}</button>
+          <button class="vote pass${record?.vote === "pass" ? " chosen" : ""}" data-do="vote:pass" aria-pressed="${record?.vote === "pass"}">${ICONS.pass}Pass${singleKbd("P")}</button>
+          <button class="vote fail${record?.vote === "fail" ? " chosen" : ""}" data-do="vote:fail" aria-pressed="${record?.vote === "fail"}">${ICONS.fail}Fail${singleKbd("F")}</button>
+          <button class="vote skip${record?.vote === "skip" ? " chosen" : ""}" data-do="vote:skip" aria-pressed="${record?.vote === "skip"}" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip${singleKbd("S")}</button>
         </div>
         <div class="foot">
           ${
             skipBlocks(item)
               ? `<span class="foot-warn">A skip here blocks the release</span>`
-              : `<span class="foot-hint">${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list</span>`
+              : `<span class="foot-hint">${singleKeys ? `${kbd("J")}${kbd("K")} next check · ` : ""}${kbd("Esc")} list</span>`
           }
-          <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
+          <span class="foot-actions"><button class="link" data-do="copy">Copy${singleKbd("C")}</button><button class="link" data-do="save">Save${singleKbd("E")}</button></span>
         </div>
       </footer>`;
 
@@ -791,7 +852,7 @@ export class VersoOverlay extends HTMLElement {
           <ui-drawer-title class="title">${escapeHtml(manifest.title)}</ui-drawer-title>
           <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}${blockedSkipText ? ` · ${blockedSkipText}` : ""}</ui-drawer-description>
         </div>
-        <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${kbd("?")}</button>
+        <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${singleKeys ? kbd("?") : '<span class="icon-glyph" aria-hidden="true">?</span>'}</button>
         <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
       </header>
       <div class="segments" aria-hidden="true">${segments}</div>

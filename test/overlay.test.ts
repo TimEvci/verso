@@ -7,7 +7,18 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import { type Manifest, parseManifest } from "../src/manifest";
-import { ago, fill, hostAllowed, mount, ringGradient, safeNavUrl, VersoOverlay } from "../src/overlay";
+import {
+  ago,
+  fill,
+  hostAllowed,
+  loadPrefs,
+  mount,
+  PREFS_KEY,
+  ringGradient,
+  safeNavUrl,
+  savePrefs,
+  VersoOverlay,
+} from "../src/overlay";
 import { castVote, type Records } from "../src/results";
 import { createVersoServer } from "../src/serve";
 import { hash, raw } from "./fixtures";
@@ -152,6 +163,7 @@ describe("the overlay", () => {
     document.querySelector("verso-overlay")?.remove();
     localStorage.clear();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   async function mountHelpOverlay() {
@@ -312,6 +324,26 @@ describe("the overlay", () => {
     [3 * 3600, "3 h ago"],
   ])("says a vote %i seconds old is %s", (seconds, text) => {
     expect(ago(new Date(now.getTime() - seconds * 1000).toISOString(), now)).toBe(text);
+  });
+
+  it("persists single-key shortcut preference globally and degrades safely when storage fails", () => {
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+
+    savePrefs({ singleKeyShortcuts: false });
+    expect(localStorage.getItem(PREFS_KEY)).toBe(JSON.stringify({ singleKeyShortcuts: false }));
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: false });
+
+    localStorage.setItem(PREFS_KEY, "{not-valid-json");
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+    expect(() => savePrefs({ singleKeyShortcuts: false })).not.toThrow();
   });
 
   it("renders help as a focusable region, manages focus transitions, and does not block arrow keys", async () => {
