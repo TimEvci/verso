@@ -5,7 +5,7 @@ import { hash, raw } from "./fixtures";
 
 const now = new Date("2026-12-16T10:00:00Z");
 const manifest = parseManifest(raw, hash);
-const [money, plain] = manifest.items as [typeof manifest.items[0], typeof manifest.items[0]];
+const [money, plain] = manifest.items as [(typeof manifest.items)[0], (typeof manifest.items)[0]];
 
 describe("votes", () => {
   it("a failed check needs a note", () => {
@@ -27,7 +27,10 @@ describe("votes", () => {
   it("passes when every item passed or a plain item was skipped", () => {
     let records = castVote({}, money, "pass", undefined, now);
     records = castVote(records, plain, "skip", undefined, now);
-    expect(summarize(manifest, records)).toMatchObject({ status: "pass", text: "verso: 1/2 passed, 0 failed, 1 skipped" });
+    expect(summarize(manifest, records)).toMatchObject({
+      status: "pass",
+      text: "verso: 1/2 passed, 0 failed, 1 skipped",
+    });
   });
 
   it("fails on any failed item", () => {

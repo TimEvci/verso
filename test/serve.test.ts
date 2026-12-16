@@ -9,7 +9,10 @@ import { raw } from "./fixtures";
 
 const dir = mkdtempSync(path.join(tmpdir(), "verso-"));
 const log = path.join(dir, "app.log");
-const server = createVersoServer({ manifestFile: path.join(dir, "checklist.yaml"), resultsDir: path.join(dir, "results") });
+const server = createVersoServer({
+  manifestFile: path.join(dir, "checklist.yaml"),
+  resultsDir: path.join(dir, "results"),
+});
 let base = "";
 const app = "http://127.0.0.1:3000";
 
@@ -36,18 +39,27 @@ describe("the Verso companion server", () => {
   });
 
   it("runs a declared command for the app's origin", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/setup`, { method: "POST", headers: { origin: app } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+      method: "POST",
+      headers: { origin: app },
+    });
     expect(response.status).toBe(200);
     expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
   });
 
   it("refuses a command from another origin", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/resend`, { method: "POST", headers: { origin: "https://evil.test" } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/resend`, {
+      method: "POST",
+      headers: { origin: "https://evil.test" },
+    });
     expect(response.status).toBe(403);
   });
 
   it("refuses a command the manifest does not declare", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/rm`, { method: "POST", headers: { origin: app } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/rm`, {
+      method: "POST",
+      headers: { origin: app },
+    });
     expect(response.status).toBe(404);
   });
 

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { overlayCss } from "../src/styles";
 
-const rule = (selector: string) => overlayCss.match(new RegExp(`\\n${selector.replace(/[.[\]]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
+const rule = (selector: string) =>
+  overlayCss.match(new RegExp(`\\n${selector.replace(/[.[\]]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
 
 describe("the overlay styles", () => {
   it("never fills a button with an inverted colour, so light and dark keep the same emphasis", () => {
