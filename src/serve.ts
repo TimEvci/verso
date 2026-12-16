@@ -5,6 +5,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { parse as parseYaml } from "yaml";
 import { findCommand, type Manifest, parseManifest } from "./manifest";
 import { validateEvidenceRegex } from "./regex";
@@ -62,8 +63,21 @@ type ManifestSnapshot =
       error: string;
     };
 
-const sameStat = (a: FileStatKey, b: FileStatKey) =>
-  a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+interface BundleSnapshot {
+  content: Buffer;
+  gzip: Buffer;
+  etag: string;
+}
+
+function makeBundleSnapshot(content: Buffer): BundleSnapshot {
+  return {
+    content,
+    gzip: gzipSync(content),
+    etag: `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`,
+  };
+}
+
+const sameStat = (a: FileStatKey, b: FileStatKey) => a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
 
 const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
@@ -212,6 +226,21 @@ export interface ServeOptions {
   manifestFile: string;
   port: number;
   resultsDir: string;
+  bundleFile?: string;
+}
+
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  return header
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  const value = Array.isArray(header) ? header.join(",") : (header ?? "");
+  return /\bgzip\b/i.test(value);
 }
 
 export function resolveResultsFile(resultsDir: string, manifestId: string): string | null {
@@ -232,13 +261,17 @@ export function resolveResultsFile(resultsDir: string, manifestId: string): stri
   return file;
 }
 
-export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
+export function createVersoServer({
+  manifestFile,
+  resultsDir,
+  bundleFile = path.join(ROOT, "dist", "verso.js"),
+}: Omit<ServeOptions, "port">) {
   const resolvedManifest = path.resolve(manifestFile);
   const baseDir = path.dirname(resolvedManifest);
   const manifestBasename = path.basename(resolvedManifest);
-  const bundleFile = path.join(ROOT, "dist", "verso.js");
-  const distDir = path.dirname(bundleFile);
-  const bundleBasename = path.basename(bundleFile);
+  const resolvedBundle = path.resolve(bundleFile);
+  const distDir = path.dirname(resolvedBundle);
+  const bundleBasename = path.basename(resolvedBundle);
 
   let closed = false;
 
@@ -311,25 +344,25 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     return reloadManifest(false);
   }
 
-  let bundleContent: Buffer | null = null;
+  let bundleSnapshot: BundleSnapshot | null = null;
   let bundleLoaded = false;
   let bundleStat: FileStatKey | null = null;
-  let bundleReloadInFlight: Promise<Buffer | null> | null = null;
+  let bundleReloadInFlight: Promise<BundleSnapshot | null> | null = null;
   let bundleReloadQueued = false;
   let bundleWatcher: FSWatcher | null = null;
   let bundleWatchFailed = false;
   let bundleDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async function readBundleFile(): Promise<Buffer | null> {
+  async function readBundleSnapshot(): Promise<BundleSnapshot | null> {
     try {
-      return await readFile(bundleFile);
+      return makeBundleSnapshot(await readFile(resolvedBundle));
     } catch (error) {
       if (isEnoent(error)) return null;
       throw error;
     }
   }
 
-  function reloadBundle(queueIfInFlight = true): Promise<Buffer | null> {
+  function reloadBundle(queueIfInFlight = true): Promise<BundleSnapshot | null> {
     if (bundleReloadInFlight) {
       if (queueIfInFlight) bundleReloadQueued = true;
       return bundleReloadInFlight;
@@ -338,10 +371,10 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       try {
         while (true) {
           bundleReloadQueued = false;
-          const content = await readBundleFile();
-          bundleContent = content;
+          const next = await readBundleSnapshot();
+          bundleSnapshot = next;
           bundleLoaded = true;
-          if (!bundleReloadQueued || closed) return content;
+          if (!bundleReloadQueued || closed) return next;
         }
       } finally {
         bundleReloadInFlight = null;
@@ -379,24 +412,24 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     }
   }
 
-  async function getBundle(): Promise<Buffer | null> {
+  async function getBundle(): Promise<BundleSnapshot | null> {
     if (!bundleWatcher && !bundleWatchFailed && !closed) {
       startBundleWatcher();
     }
     if (bundleWatchFailed) {
       try {
-        const stats = await stat(bundleFile);
+        const stats = await stat(resolvedBundle);
         const info: FileStatKey = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
-        if (!bundleLoaded || !bundleStat || !sameStat(bundleStat, info) || bundleContent === null) {
-          bundleContent = await readFile(bundleFile);
+        if (!bundleLoaded || !bundleStat || !sameStat(bundleStat, info) || bundleSnapshot === null) {
+          bundleSnapshot = makeBundleSnapshot(await readFile(resolvedBundle));
           bundleStat = info;
           bundleLoaded = true;
         }
         if (!bundleWatcher && !closed) startBundleWatcher();
-        return bundleContent;
+        return bundleSnapshot;
       } catch (error) {
         if (isEnoent(error)) {
-          bundleContent = null;
+          bundleSnapshot = null;
           bundleStat = null;
           bundleLoaded = true;
           return null;
@@ -404,7 +437,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
         throw error;
       }
     }
-    if (bundleLoaded) return bundleContent;
+    if (bundleLoaded) return bundleSnapshot;
     return reloadBundle(false);
   }
 
@@ -438,12 +471,32 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     if (request.method === "GET" && url.pathname === "/verso.js") {
       const bundle = await getBundle();
       if (bundle === null) return send(404, "Run npm run build first", "text/plain");
-      response.writeHead(200, { "content-type": "text/javascript", "content-length": String(bundle.byteLength), ...cors });
-      response.end(bundle);
+      const headers: Record<string, string> = {
+        ...cors,
+        vary: "origin, accept-encoding",
+        "cache-control": "no-cache",
+        etag: bundle.etag,
+      };
+      if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
+        response.writeHead(304, headers);
+        response.end();
+        return;
+      }
+      const gzip = acceptsGzip(request.headers["accept-encoding"]);
+      const payload = gzip ? bundle.gzip : bundle.content;
+      headers["content-type"] = "text/javascript";
+      headers["content-length"] = String(payload.length);
+      if (gzip) headers["content-encoding"] = "gzip";
+      response.writeHead(200, headers);
+      response.end(payload);
       return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {
-      response.writeHead(200, { "content-type": "application/json", "content-length": String(manifestJson.byteLength), ...cors });
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": String(manifestJson.byteLength),
+        ...cors,
+      });
       response.end(manifestJson);
       return;
     }

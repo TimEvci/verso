@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import http, { request as httpRequest } from "node:http";
 import { type AddressInfo, createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import * as manifestModule from "../src/manifest";
@@ -39,13 +40,20 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const dir = mkdtempSync(path.join(tmpdir(), "verso-"));
 const log = path.join(dir, "app.log");
-const server = createVersoServer({ manifestFile: path.join(dir, "checklist.yaml"), resultsDir: path.join(dir, "results") });
-let port = 0;
+const bundle = path.join(dir, "verso.js");
+const server = createVersoServer({
+  manifestFile: path.join(dir, "checklist.yaml"),
+  resultsDir: path.join(dir, "results"),
+  bundleFile: bundle,
+});
 let base = "";
+let port = 0;
 const app = "http://127.0.0.1:3000";
-const builtOverlay = path.resolve(import.meta.dirname, "..", "dist", "verso.js");
 
-function sendRaw(reqPath: string, options: { method?: string; host?: string | null; headers?: Record<string, string> } = {}) {
+function sendRaw(
+  reqPath: string,
+  options: { method?: string; host?: string | null; headers?: Record<string, string> } = {},
+) {
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
     const headers: Record<string, string> = { ...options.headers };
     if (options.host !== undefined && options.host !== null) {
@@ -71,9 +79,21 @@ function sendRaw(reqPath: string, options: { method?: string; host?: string | nu
   });
 }
 
+function rawGet(urlPath: string, headers: Record<string, string> = {}) {
+  return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+    const req = http.get({ hostname: "127.0.0.1", port, path: urlPath, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on("error", reject);
+  });
+}
+
 beforeAll(async () => {
   writeFileSync(path.join(dir, "checklist.yaml"), stringify(raw));
   writeFileSync(log, "boot\n");
+  writeFileSync(bundle, `console.log("verso bundle");\n`.repeat(100));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   port = (server.address() as AddressInfo).port;
   base = `http://127.0.0.1:${port}`;
@@ -95,18 +115,27 @@ describe("the Verso companion server", () => {
   });
 
   it("runs a declared command for the app's origin", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/setup`, { method: "POST", headers: { origin: app } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+      method: "POST",
+      headers: { origin: app },
+    });
     expect(response.status).toBe(200);
     expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
   });
 
   it("refuses a command from another origin", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/resend`, { method: "POST", headers: { origin: "https://evil.test" } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/resend`, {
+      method: "POST",
+      headers: { origin: "https://evil.test" },
+    });
     expect(response.status).toBe(403);
   });
 
   it("refuses a command the manifest does not declare", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/rm`, { method: "POST", headers: { origin: app } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/rm`, {
+      method: "POST",
+      headers: { origin: app },
+    });
     expect(response.status).toBe(404);
   });
 
@@ -114,6 +143,39 @@ describe("the Verso companion server", () => {
     const response = await fetch(`${base}/results`, { method: "POST", headers: { origin: app }, body: "## App v1\n" });
     expect(response.status).toBe(200);
     expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
+  });
+
+  it("serves /verso.js with ETag revalidation and gzip compression", async () => {
+    const plain = await rawGet("/verso.js", { "accept-encoding": "identity" });
+    expect(plain.status).toBe(200);
+    expect(plain.headers["content-type"]).toBe("text/javascript");
+    expect(plain.headers["content-encoding"]).toBeUndefined();
+    expect(plain.headers["cache-control"]).toBe("no-cache");
+    expect(plain.headers.etag).toMatch(/^"[0-9a-f]{16}"$/);
+    expect(plain.headers.vary).toContain("accept-encoding");
+
+    const gzipped = await rawGet("/verso.js", { "accept-encoding": "gzip" });
+    expect(gzipped.status).toBe(200);
+    expect(gzipped.headers["content-encoding"]).toBe("gzip");
+    expect(gzipped.headers.etag).toBe(plain.headers.etag);
+    expect(gzipped.body.length).toBeLessThan(plain.body.length);
+    expect(gunzipSync(gzipped.body).toString("utf8")).toBe(plain.body.toString("utf8"));
+
+    const notModified = await rawGet("/verso.js", {
+      "accept-encoding": "gzip",
+      "if-none-match": plain.headers.etag as string,
+    });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.etag).toBe(plain.headers.etag);
+    expect(notModified.headers["cache-control"]).toBe("no-cache");
+    expect(notModified.body.length).toBe(0);
+
+    const stale = await rawGet("/verso.js", {
+      "accept-encoding": "gzip",
+      "if-none-match": '"0000000000000000"',
+    });
+    expect(stale.status).toBe(200);
+    expect(stale.headers["content-encoding"]).toBe("gzip");
   });
 
   it("advances cursor incrementally and returns reset: false on idle polls", async () => {
@@ -328,11 +390,10 @@ describe("the Verso companion server", () => {
   });
 
   it("allows loopback Host headers", async () => {
-    const expectedOverlayStatus = existsSync(builtOverlay) ? 200 : 404;
     for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `LOCALHOST:${port}`, `[::1]:${port}`]) {
       expect((await sendRaw("/manifest.json", { host })).status).toBe(200);
       expect((await sendRaw("/evidence/emails?offset=0", { host })).status).toBe(200);
-      expect((await sendRaw("/verso.js", { host })).status).toBe(expectedOverlayStatus);
+      expect((await sendRaw("/verso.js", { host })).status).toBe(200);
     }
   });
 
@@ -363,7 +424,15 @@ describe("the Verso companion server", () => {
 
 describe("isAllowedHost", () => {
   it("accepts loopback hosts with optional ports and mixed case", () => {
-    for (const host of ["127.0.0.1", "127.0.0.1:4870", "localhost", "localhost:4870", "LOCALHOST:4870", "[::1]", "[::1]:4870"]) {
+    for (const host of [
+      "127.0.0.1",
+      "127.0.0.1:4870",
+      "localhost",
+      "localhost:4870",
+      "LOCALHOST:4870",
+      "[::1]",
+      "[::1]:4870",
+    ]) {
       expect(isAllowedHost(host)).toBe(true);
     }
   });
@@ -398,17 +467,12 @@ describe("resolveResultsFile", () => {
     expect(resolveResultsFile(resultsDir, id)).toBe(path.resolve(resultsDir, `${id}.md`));
   });
 
-  it.each([
-    "../escaped-canary",
-    "a/b",
-    "a\\b",
-    "../verso-results-evil/canary",
-    "/etc/passwd",
-    "bad\0id",
-    "",
-  ])("rejects unsafe id %s", (id) => {
-    expect(resolveResultsFile(resultsDir, id)).toBeNull();
-  });
+  it.each(["../escaped-canary", "a/b", "a\\b", "../verso-results-evil/canary", "/etc/passwd", "bad\0id", ""])(
+    "rejects unsafe id %s",
+    (id) => {
+      expect(resolveResultsFile(resultsDir, id)).toBeNull();
+    },
+  );
 });
 
 async function waitFor(check: () => Promise<boolean>, timeoutMs = 500, intervalMs = 15): Promise<number> {
@@ -424,12 +488,14 @@ describe("manifest and bundle watching", () => {
   const cacheDir = mkdtempSync(path.join(tmpdir(), "verso-cache-"));
   const manifestFile = path.join(cacheDir, "checklist.yaml");
   const logFile = path.join(cacheDir, "app.log");
-  const cacheServer = createVersoServer({ manifestFile, resultsDir: path.join(cacheDir, "results") });
+  const bundleFile = path.join(cacheDir, "verso.js");
+  const cacheServer = createVersoServer({ manifestFile, resultsDir: path.join(cacheDir, "results"), bundleFile });
   let cacheBase = "";
 
   beforeAll(async () => {
     writeFileSync(manifestFile, stringify(raw));
     writeFileSync(logFile, "boot\n");
+    writeFileSync(bundleFile, 'console.log("cached verso bundle");\n');
     await new Promise<void>((resolve) => cacheServer.listen(0, "127.0.0.1", resolve));
     cacheBase = `http://127.0.0.1:${(cacheServer.address() as AddressInfo).port}`;
   });
@@ -455,9 +521,7 @@ describe("manifest and bundle watching", () => {
     // Warm the cache
     const initial = await fetch(`${cacheBase}/manifest.json`);
     expect(initial.status).toBe(200);
-    await fetch(`${cacheBase}/verso.js`);
-
-    const hasDistDir = existsSync(path.dirname(builtOverlay));
+    expect((await fetch(`${cacheBase}/verso.js`)).status).toBe(200);
 
     const parseSpy = vi.mocked(manifestModule.parseManifest);
     const readFileSyncSpy = vi.mocked(fs.readFileSync);
@@ -480,16 +544,15 @@ describe("manifest and bundle watching", () => {
     expect((await manifestRes.json()).title).toBe("App v1");
 
     const bundleRes = await fetch(`${cacheBase}/verso.js`);
-    expect([200, 404]).toContain(bundleRes.status);
+    expect(bundleRes.status).toBe(200);
+    expect(bundleRes.headers.get("etag")).toMatch(/^"[0-9a-f]{16}"$/);
 
     expect(parseSpy).not.toHaveBeenCalled();
     expect(readFileSyncSpy).not.toHaveBeenCalled();
     expect(existsSyncSpy).not.toHaveBeenCalled();
     expect(statSyncSpy).not.toHaveBeenCalled();
     expect(readFileSpy).not.toHaveBeenCalled();
-    if (hasDistDir) {
-      expect(statSpy).not.toHaveBeenCalled();
-    }
+    expect(statSpy).not.toHaveBeenCalled();
 
     const markRes = await fetch(`${cacheBase}/evidence/emails`);
     expect(markRes.status).toBe(200);

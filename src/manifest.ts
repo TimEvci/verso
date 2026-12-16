@@ -101,7 +101,12 @@ function command(value: unknown, where: string): Command {
   };
 }
 
-function item(value: unknown, index: number, evidence: Record<string, Evidence>, appOrigin: string): Omit<Item, "hash"> {
+function item(
+  value: unknown,
+  index: number,
+  evidence: Record<string, Evidence>,
+  appOrigin: string,
+): Omit<Item, "hash"> {
   const where = `items[${index}]`;
   if (!isObject(value)) throw new ManifestError(`${where} must be an object`);
   const id = text(value, "id", where);
