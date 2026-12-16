@@ -7,25 +7,112 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { findCommand, type Manifest, parseManifest } from "./manifest";
+import { validateEvidenceRegex } from "./regex";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMMAND_TIMEOUT_MS = 180_000;
-const MAX_EVIDENCE_BYTES = 256 * 1024;
 const WATCH_DEBOUNCE_MS = 50;
+export const MAX_EVIDENCE_BYTES = 256 * 1024;
+export const MAX_EVIDENCE_LINE_LENGTH = 16 * 1024;
+export const MAX_EVIDENCE_TIME_MS = 200;
+export const MAX_RESULTS_BYTES = 1024 * 1024;
+
+export class PayloadTooLargeError extends Error {}
+
+const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+export function isAllowedHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader || /[\s@/?#\\]/.test(hostHeader)) return false;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return false;
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return ALLOWED_HOSTS.has(hostname);
+  } catch {
+    return false;
+  }
+}
 
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
 
-export function loadManifest(file: string): Manifest {
-  return parseManifest(parseYaml(readFileSync(file, "utf8")), hash);
+interface FileStatKey {
+  mtimeMs: number;
+  size: number;
+  ino: number;
 }
 
-async function fileSize(file: string): Promise<number | null> {
+type ManifestSnapshot =
+  | {
+      ok: true;
+      manifest: Manifest;
+      appOrigin: string;
+      cors: Record<string, string>;
+      manifestJson: Buffer;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+const sameStat = (a: FileStatKey, b: FileStatKey) =>
+  a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+
+const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+
+async function fileSize(file: string): Promise<number | undefined> {
   try {
     return (await stat(file)).size;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if (isEnoent(error)) return undefined;
     throw error;
   }
+}
+
+function sanitizeManifest(manifest: Manifest) {
+  const { cwd: _cwd, ...rest } = manifest;
+  return {
+    ...rest,
+    items: rest.items.map(({ setup, actions, ...item }) => ({
+      ...item,
+      setup: setup && { id: setup.id, label: setup.label },
+      actions: actions.map(({ id, label }) => ({ id, label })),
+    })),
+  };
+}
+
+async function loadManifestSnapshot(file: string): Promise<ManifestSnapshot> {
+  try {
+    const raw = await readFile(file, "utf8");
+    const manifest = parseManifest(parseYaml(raw), hash);
+    const appOrigin = new URL(manifest.app).origin;
+    const cors = {
+      "access-control-allow-origin": appOrigin,
+      "access-control-allow-methods": "GET, POST",
+      "access-control-allow-headers": "content-type",
+      vary: "origin",
+    };
+    return {
+      ok: true,
+      manifest,
+      appOrigin,
+      cors,
+      manifestJson: Buffer.from(JSON.stringify(sanitizeManifest(manifest)), "utf8"),
+    };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
+}
+
+export function loadManifest(file: string): Manifest {
+  return parseManifest(parseYaml(readFileSync(file, "utf8")), hash);
 }
 
 export interface EvidenceEntry {
@@ -38,29 +125,37 @@ export async function readEvidence(
   file: string,
   match: string,
   offset: number,
-): Promise<{ offset: number; entries: EvidenceEntry[] }> {
+): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
   const size = await fileSize(file);
-  if (size === null) return { offset: 0, entries: [] };
-  const start = offset > size ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
-  if (start >= size) return { offset: size, entries: [] };
+  if (size === undefined) return { offset: 0, entries: [], reset: true };
+  const reset = offset > size;
+  const start = reset ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
+  if (start >= size) return { offset: size, entries: [], reset };
   const chunks: Buffer[] = [];
   for await (const chunk of createReadStream(file, { start, end: size - 1 })) {
     chunks.push(chunk as Buffer);
   }
+  const check = validateEvidenceRegex(match);
+  if (!check.ok) throw new Error(check.reason);
+  const buffer = Buffer.concat(chunks);
+  const lastNewline = buffer.lastIndexOf(0x0a);
+  if (lastNewline === -1) return { offset: start, entries: [], reset };
   const pattern = new RegExp(match);
   const entries: EvidenceEntry[] = [];
-  Buffer.concat(chunks)
-    .toString("utf8")
-    .split("\n")
-    .forEach((text, line) => {
-      const found = pattern.exec(text);
-      if (!found) return;
-      const groups = Object.fromEntries(
-        Object.entries(found.groups ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
-      );
-      entries.push({ line, text: found[0], groups });
-    });
-  return { offset: size, entries };
+  const lines = buffer.subarray(0, lastNewline).toString("utf8").split("\n");
+  const startedAt = performance.now();
+  for (let line = 0; line < lines.length; line++) {
+    if (performance.now() - startedAt > MAX_EVIDENCE_TIME_MS) break;
+    const rawLine = lines[line]!;
+    const text = rawLine.length > MAX_EVIDENCE_LINE_LENGTH ? rawLine.slice(0, MAX_EVIDENCE_LINE_LENGTH) : rawLine;
+    const found = pattern.exec(text);
+    if (!found) continue;
+    const groups = Object.fromEntries(
+      Object.entries(found.groups ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    );
+    entries.push({ line, text: found[0], groups });
+  }
+  return { offset: start + lastNewline + 1, entries, reset };
 }
 
 function runCommand(command: string, cwd: string) {
@@ -92,10 +187,25 @@ function lastJsonLine(output: string): unknown {
   return undefined;
 }
 
-async function body(request: IncomingMessage): Promise<string> {
+async function body(request: IncomingMessage, maxBytes = MAX_RESULTS_BYTES): Promise<string> {
+  const contentLength = request.headers["content-length"];
+  if (contentLength !== undefined) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new PayloadTooLargeError(`Request body exceeds ${maxBytes} bytes`);
+    }
+  }
   const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.byteLength;
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError(`Request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
 export interface ServeOptions {
@@ -122,50 +232,6 @@ export function resolveResultsFile(resultsDir: string, manifestId: string): stri
   return file;
 }
 
-type ManifestSnapshot =
-  | {
-      ok: true;
-      manifest: Manifest;
-      appOrigin: string;
-      cors: Record<string, string>;
-      manifestJson: Buffer;
-    }
-  | {
-      ok: false;
-      error: string;
-    };
-
-function sanitizeManifestJson(manifest: Manifest): Buffer {
-  const { cwd: _cwd, ...rest } = manifest;
-  return Buffer.from(
-    JSON.stringify({
-      ...rest,
-      items: rest.items.map(({ setup, actions, ...item }) => ({
-        ...item,
-        setup: setup && { id: setup.id, label: setup.label },
-        actions: actions.map(({ id, label }) => ({ id, label })),
-      })),
-    }),
-    "utf8",
-  );
-}
-
-async function loadManifestSnapshot(file: string): Promise<ManifestSnapshot> {
-  try {
-    const manifest = parseManifest(parseYaml(await readFile(file, "utf8")), hash);
-    const appOrigin = new URL(manifest.app).origin;
-    const cors = {
-      "access-control-allow-origin": appOrigin,
-      "access-control-allow-methods": "GET, POST",
-      "access-control-allow-headers": "content-type",
-      vary: "origin",
-    };
-    return { ok: true, manifest, appOrigin, cors, manifestJson: sanitizeManifestJson(manifest) };
-  } catch (error) {
-    return { ok: false, error: (error as Error).message };
-  }
-}
-
 export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
   const resolvedManifest = path.resolve(manifestFile);
   const baseDir = path.dirname(resolvedManifest);
@@ -183,9 +249,9 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
   let manifestWatchFailed = false;
   let manifestDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function reloadManifest(): Promise<ManifestSnapshot> {
+  function reloadManifest(queueIfInFlight = true): Promise<ManifestSnapshot> {
     if (manifestReloadInFlight) {
-      manifestReloadQueued = true;
+      if (queueIfInFlight) manifestReloadQueued = true;
       return manifestReloadInFlight;
     }
     manifestReloadInFlight = (async () => {
@@ -208,7 +274,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     if (manifestDebounceTimer) clearTimeout(manifestDebounceTimer);
     manifestDebounceTimer = setTimeout(() => {
       manifestDebounceTimer = null;
-      if (!closed) void reloadManifest();
+      if (!closed) void reloadManifest(true);
     }, WATCH_DEBOUNCE_MS);
   }
 
@@ -237,17 +303,17 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       startManifestWatcher();
     }
     if (manifestWatchFailed) {
-      const next = await reloadManifest();
+      const next = await reloadManifest(true);
       if (next.ok && !manifestWatcher && !closed) startManifestWatcher();
       return next;
     }
     if (manifestSnapshot !== null) return manifestSnapshot;
-    return reloadManifest();
+    return reloadManifest(false);
   }
 
   let bundleContent: Buffer | null = null;
   let bundleLoaded = false;
-  let bundleMtimeMs: number | null = null;
+  let bundleStat: FileStatKey | null = null;
   let bundleReloadInFlight: Promise<Buffer | null> | null = null;
   let bundleReloadQueued = false;
   let bundleWatcher: FSWatcher | null = null;
@@ -258,14 +324,14 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     try {
       return await readFile(bundleFile);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      if (isEnoent(error)) return null;
       throw error;
     }
   }
 
-  function reloadBundle(): Promise<Buffer | null> {
+  function reloadBundle(queueIfInFlight = true): Promise<Buffer | null> {
     if (bundleReloadInFlight) {
-      bundleReloadQueued = true;
+      if (queueIfInFlight) bundleReloadQueued = true;
       return bundleReloadInFlight;
     }
     bundleReloadInFlight = (async () => {
@@ -289,7 +355,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     if (bundleDebounceTimer) clearTimeout(bundleDebounceTimer);
     bundleDebounceTimer = setTimeout(() => {
       bundleDebounceTimer = null;
-      if (!closed) void reloadBundle();
+      if (!closed) void reloadBundle(true);
     }, WATCH_DEBOUNCE_MS);
   }
 
@@ -319,18 +385,19 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     }
     if (bundleWatchFailed) {
       try {
-        const info = await stat(bundleFile);
-        if (!bundleLoaded || bundleMtimeMs !== info.mtimeMs || bundleContent === null) {
+        const stats = await stat(bundleFile);
+        const info: FileStatKey = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+        if (!bundleLoaded || !bundleStat || !sameStat(bundleStat, info) || bundleContent === null) {
           bundleContent = await readFile(bundleFile);
-          bundleMtimeMs = info.mtimeMs;
+          bundleStat = info;
           bundleLoaded = true;
         }
         if (!bundleWatcher && !closed) startBundleWatcher();
         return bundleContent;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (isEnoent(error)) {
           bundleContent = null;
-          bundleMtimeMs = null;
+          bundleStat = null;
           bundleLoaded = true;
           return null;
         }
@@ -338,10 +405,15 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       }
     }
     if (bundleLoaded) return bundleContent;
-    return reloadBundle();
+    return reloadBundle(false);
   }
 
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    if (!isAllowedHost(request.headers.host)) {
+      response.writeHead(403, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Forbidden host" }));
+      return;
+    }
     const snapshot = await getManifestSnapshot();
     if (!snapshot.ok) {
       response.writeHead(500, { "content-type": "application/json" });
@@ -364,14 +436,14 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     }
 
     if (request.method === "GET" && url.pathname === "/verso.js") {
-      const content = await getBundle();
-      if (content === null) return send(404, "Run npm run build first", "text/plain");
-      response.writeHead(200, { "content-type": "text/javascript", "content-length": content.byteLength, ...cors });
-      response.end(content);
+      const bundle = await getBundle();
+      if (bundle === null) return send(404, "Run npm run build first", "text/plain");
+      response.writeHead(200, { "content-type": "text/javascript", "content-length": String(bundle.byteLength), ...cors });
+      response.end(bundle);
       return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {
-      response.writeHead(200, { "content-type": "application/json", "content-length": manifestJson.byteLength, ...cors });
+      response.writeHead(200, { "content-type": "application/json", "content-length": String(manifestJson.byteLength), ...cors });
       response.end(manifestJson);
       return;
     }
@@ -394,7 +466,18 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     if (request.method === "POST" && url.pathname === "/results") {
       const file = resolveResultsFile(resultsDir, manifest.id);
       if (!file) return send(400, { error: "Invalid results file path" });
-      const markdown = await body(request);
+      let markdown: string;
+      try {
+        markdown = await body(request, MAX_RESULTS_BYTES);
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          request.resume();
+          response.writeHead(413, { "content-type": "application/json", ...cors });
+          response.end(JSON.stringify({ error: "Payload too large" }));
+          return;
+        }
+        throw error;
+      }
       await mkdir(path.resolve(resultsDir), { recursive: true });
       await writeFile(file, markdown);
       return send(200, { file });

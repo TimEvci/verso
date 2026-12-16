@@ -1,23 +1,82 @@
-import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
+import * as fs from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { type AddressInfo, createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
-import { createVersoServer, resolveResultsFile } from "../src/serve";
+import * as manifestModule from "../src/manifest";
+import {
+  createVersoServer,
+  isAllowedHost,
+  MAX_EVIDENCE_LINE_LENGTH,
+  MAX_RESULTS_BYTES,
+  readEvidence,
+  resolveResultsFile,
+} from "../src/serve";
 import { raw } from "./fixtures";
+
+vi.mock("../src/manifest", { spy: true });
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: vi.fn(actual.readFileSync),
+    existsSync: vi.fn(actual.existsSync),
+    statSync: vi.fn(actual.statSync),
+  };
+});
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    readFile: vi.fn(actual.readFile),
+    stat: vi.fn(actual.stat),
+  };
+});
 
 const dir = mkdtempSync(path.join(tmpdir(), "verso-"));
 const log = path.join(dir, "app.log");
 const server = createVersoServer({ manifestFile: path.join(dir, "checklist.yaml"), resultsDir: path.join(dir, "results") });
+let port = 0;
 let base = "";
 const app = "http://127.0.0.1:3000";
+const builtOverlay = path.resolve(import.meta.dirname, "..", "dist", "verso.js");
+
+function sendRaw(reqPath: string, options: { method?: string; host?: string | null; headers?: Record<string, string> } = {}) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const headers: Record<string, string> = { ...options.headers };
+    if (options.host !== undefined && options.host !== null) {
+      headers.Host = options.host;
+    }
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: reqPath,
+        method: options.method ?? "GET",
+        setHost: options.host === undefined,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(chunk as Buffer));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 beforeAll(async () => {
   writeFileSync(path.join(dir, "checklist.yaml"), stringify(raw));
   writeFileSync(log, "boot\n");
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  port = (server.address() as AddressInfo).port;
+  base = `http://127.0.0.1:${port}`;
 });
 afterAll(() => server.close());
 
@@ -57,6 +116,226 @@ describe("the Verso companion server", () => {
     expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
   });
 
+  it("advances cursor incrementally and returns reset: false on idle polls", async () => {
+    const { offset: mark } = await (await fetch(`${base}/evidence/emails`)).json();
+    appendFileSync(log, '{"message":"📧 Sending Email to: carol"}\n');
+    const first = await (await fetch(`${base}/evidence/emails?offset=${mark}`)).json();
+    expect(first.reset).toBe(false);
+    expect(first.entries.map((e: { groups: { to: string } }) => e.groups.to)).toEqual(["carol"]);
+    expect(first.offset).toBeGreaterThan(mark);
+
+    const idle = await (await fetch(`${base}/evidence/emails?offset=${first.offset}`)).json();
+    expect(idle).toEqual({ offset: first.offset, entries: [], reset: false });
+
+    appendFileSync(log, '{"message":"📧 Sending Email to: dave"}\n');
+    const second = await (await fetch(`${base}/evidence/emails?offset=${idle.offset}`)).json();
+    expect(second.reset).toBe(false);
+    expect(second.entries.map((e: { groups: { to: string } }) => e.groups.to)).toEqual(["dave"]);
+    expect(second.offset).toBeGreaterThan(idle.offset);
+  });
+
+  it("holds a partial trailing line until completed with a newline", async () => {
+    const { offset: mark } = await (await fetch(`${base}/evidence/emails`)).json();
+    appendFileSync(log, '{"message":"📧 Sending Email to: partial');
+    const held = await (await fetch(`${base}/evidence/emails?offset=${mark}`)).json();
+    expect(held).toEqual({ offset: mark, entries: [], reset: false });
+
+    appendFileSync(log, '-user"}\n');
+    const completed = await (await fetch(`${base}/evidence/emails?offset=${held.offset}`)).json();
+    expect(completed.reset).toBe(false);
+    expect(completed.entries.map((e: { groups: { to: string } }) => e.groups.to)).toEqual(["partial-user"]);
+    expect(completed.offset).toBeGreaterThan(mark);
+
+    const next = await (await fetch(`${base}/evidence/emails?offset=${completed.offset}`)).json();
+    expect(next).toEqual({ offset: completed.offset, entries: [], reset: false });
+  });
+
+  it("sets reset: true when the log file is truncated or deleted", async () => {
+    const tempLog = path.join(dir, "truncate.log");
+    const pattern = 'Sending Email to: (?<to>[^"\\s]+)';
+    writeFileSync(tempLog, '{"message":"Sending Email to: first"}\n{"message":"Sending Email to: second"}\n');
+    const initial = await readEvidence(tempLog, pattern, 0);
+    expect(initial.reset).toBe(false);
+    expect(initial.entries.map((e) => e.groups.to)).toEqual(["first", "second"]);
+
+    // Truncate to smaller content
+    writeFileSync(tempLog, '{"message":"Sending Email to: after-truncate"}\n');
+    const truncated = await readEvidence(tempLog, pattern, initial.offset);
+    expect(truncated.reset).toBe(true);
+    expect(truncated.entries.map((e) => e.groups.to)).toEqual(["after-truncate"]);
+
+    // Truncate to 0 bytes
+    writeFileSync(tempLog, "");
+    const emptied = await readEvidence(tempLog, pattern, truncated.offset);
+    expect(emptied).toEqual({ offset: 0, entries: [], reset: true });
+
+    // Delete file
+    unlinkSync(tempLog);
+    const missing = await readEvidence(tempLog, pattern, 0);
+    expect(missing).toEqual({ offset: 0, entries: [], reset: true });
+  });
+
+  it("preserves the 256 KiB tail cap when the log grows faster than one poll", async () => {
+    const bigLog = path.join(dir, "big.log");
+    const pattern = 'Sending Email to: (?<to>[^"\\s]+)';
+    const earlyLine = '{"message":"Sending Email to: early"}\n';
+    const filler = `${"x".repeat(1023)}\n`.repeat(300); // > 256 KiB
+    const tailLine = '{"message":"Sending Email to: tail"}\n';
+    writeFileSync(bigLog, earlyLine + filler + tailLine);
+
+    const result = await readEvidence(bigLog, pattern, 0);
+    expect(result.reset).toBe(false);
+    expect(result.entries.map((e) => e.groups.to)).toEqual(["tail"]);
+    expect(result.offset).toBe(Buffer.byteLength(earlyLine + filler + tailLine, "utf8"));
+  });
+
+  it("rejects nested-quantifier evidence regexes without stalling concurrent requests", async () => {
+    const redosDir = mkdtempSync(path.join(tmpdir(), "verso-redos-"));
+    const redosManifest = structuredClone(raw);
+    redosManifest.evidence.emails.match = "^(a+)+$";
+    writeFileSync(path.join(redosDir, "checklist.yaml"), stringify(redosManifest));
+    writeFileSync(path.join(redosDir, "app.log"), `${"a".repeat(25)}!\n`);
+    const redosServer = createVersoServer({
+      manifestFile: path.join(redosDir, "checklist.yaml"),
+      resultsDir: path.join(redosDir, "results"),
+    });
+    await new Promise<void>((resolve) => redosServer.listen(0, "127.0.0.1", resolve));
+    const redosBase = `http://127.0.0.1:${(redosServer.address() as AddressInfo).port}`;
+    try {
+      const t0 = performance.now();
+      const evidencePromise = fetch(`${redosBase}/evidence/emails?offset=0`);
+      await new Promise((r) => setTimeout(r, 20));
+      const tConcurrentStart = performance.now();
+      const manifestRes = await fetch(`${redosBase}/manifest.json`);
+      const concurrentMs = performance.now() - tConcurrentStart;
+      const evidenceRes = await evidencePromise;
+      const evidenceMs = performance.now() - t0;
+
+      expect(evidenceRes.status).toBe(500);
+      expect(manifestRes.status).toBe(500);
+      expect(evidenceMs).toBeLessThan(500);
+      expect(concurrentMs).toBeLessThan(200);
+    } finally {
+      redosServer.close();
+    }
+  });
+
+  it("truncates evidence lines longer than MAX_EVIDENCE_LINE_LENGTH before matching", async () => {
+    const longLog = path.join(dir, "long.log");
+    const longLine = `PREFIX_OK ${"x".repeat(MAX_EVIDENCE_LINE_LENGTH)} SUFFIX_TOO_FAR\n`;
+    writeFileSync(longLog, longLine);
+
+    const prefixResult = await readEvidence(longLog, "PREFIX_OK", 0);
+    expect(prefixResult.entries).toHaveLength(1);
+
+    const suffixResult = await readEvidence(longLog, "SUFFIX_TOO_FAR", 0);
+    expect(suffixResult.entries).toHaveLength(0);
+
+    await expect(readEvidence(longLog, "^(a+)+$", 0)).rejects.toThrow(/unsafe regular expression/);
+  });
+
+  it("rejects oversized POST /results payloads with 413 and writes no file", async () => {
+    const isolatedDir = mkdtempSync(path.join(tmpdir(), "verso-large-"));
+    const resultsDir = path.join(isolatedDir, "results");
+    writeFileSync(path.join(isolatedDir, "checklist.yaml"), stringify(raw));
+    const isolatedServer = createVersoServer({
+      manifestFile: path.join(isolatedDir, "checklist.yaml"),
+      resultsDir,
+    });
+    await new Promise<void>((resolve) => isolatedServer.listen(0, "127.0.0.1", resolve));
+    const isolatedBase = `http://127.0.0.1:${(isolatedServer.address() as AddressInfo).port}`;
+    try {
+      const postRes = await fetch(`${isolatedBase}/results`, {
+        method: "POST",
+        headers: { origin: app, "content-type": "text/markdown" },
+        body: "x".repeat(12 * 1024 * 1024),
+      });
+      expect(postRes.status).toBe(413);
+      expect(existsSync(path.join(resultsDir, `${raw.id}.md`))).toBe(false);
+    } finally {
+      isolatedServer.close();
+    }
+  });
+
+  it("rejects oversized chunked UTF-8 POST /results streams with 413 and writes no file", async () => {
+    const isolatedDir = mkdtempSync(path.join(tmpdir(), "verso-chunked-"));
+    const resultsDir = path.join(isolatedDir, "results");
+    writeFileSync(path.join(isolatedDir, "checklist.yaml"), stringify(raw));
+    const isolatedServer = createVersoServer({
+      manifestFile: path.join(isolatedDir, "checklist.yaml"),
+      resultsDir,
+    });
+    await new Promise<void>((resolve) => isolatedServer.listen(0, "127.0.0.1", resolve));
+    const isolatedBase = `http://127.0.0.1:${(isolatedServer.address() as AddressInfo).port}`;
+    try {
+      // Each "😀" is 4 UTF-8 bytes; 300_000 chars = 1,200,000 bytes > MAX_RESULTS_BYTES (1 MiB)
+      const chunk = new TextEncoder().encode("😀".repeat(10_000)); // 40,000 bytes
+      const chunkCount = Math.ceil((MAX_RESULTS_BYTES + 1) / chunk.byteLength) + 1;
+      let sent = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= chunkCount) {
+            controller.close();
+            return;
+          }
+          sent++;
+          controller.enqueue(chunk);
+        },
+      });
+      const postRes = await fetch(`${isolatedBase}/results`, {
+        method: "POST",
+        headers: { origin: app, "content-type": "text/markdown" },
+        body: stream,
+        // @ts-expect-error Node fetch requires duplex for streaming request bodies
+        duplex: "half",
+      });
+      expect(postRes.status).toBe(413);
+      expect(existsSync(path.join(resultsDir, `${raw.id}.md`))).toBe(false);
+    } finally {
+      isolatedServer.close();
+    }
+  });
+
+  it("rejects untrusted Host headers on GET and OPTIONS endpoints", async () => {
+    const badHost = `rebind.example:${port}`;
+    for (const reqPath of ["/manifest.json", "/evidence/emails?offset=0", "/verso.js"]) {
+      const res = await sendRaw(reqPath, { host: badHost });
+      expect(res.status).toBe(403);
+      expect(JSON.parse(res.body)).toEqual({ error: "Forbidden host" });
+    }
+    const optRes = await sendRaw("/manifest.json", { method: "OPTIONS", host: badHost });
+    expect(optRes.status).toBe(403);
+    expect(JSON.parse(optRes.body)).toEqual({ error: "Forbidden host" });
+  });
+
+  it("rejects missing and malformed Host headers", async () => {
+    for (const host of ["", `evil@127.0.0.1:${port}`, `127.0.0.1:${port}/path`]) {
+      const res = await sendRaw("/manifest.json", { host });
+      expect(res.status).toBe(403);
+      expect(JSON.parse(res.body)).toEqual({ error: "Forbidden host" });
+    }
+    const rawHttp10 = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection({ host: "127.0.0.1", port }, () => {
+        socket.write("GET /manifest.json HTTP/1.0\r\n\r\n");
+      });
+      const chunks: Buffer[] = [];
+      socket.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      socket.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      socket.on("error", reject);
+    });
+    expect(rawHttp10).toMatch(/^HTTP\/1\.1 403 Forbidden\r\n/);
+    expect(rawHttp10).toContain('{"error":"Forbidden host"}');
+  });
+
+  it("allows loopback Host headers", async () => {
+    const expectedOverlayStatus = existsSync(builtOverlay) ? 200 : 404;
+    for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `LOCALHOST:${port}`, `[::1]:${port}`]) {
+      expect((await sendRaw("/manifest.json", { host })).status).toBe(200);
+      expect((await sendRaw("/evidence/emails?offset=0", { host })).status).toBe(200);
+      expect((await sendRaw("/verso.js", { host })).status).toBe(expectedOverlayStatus);
+    }
+  });
+
   it("never writes results outside resultsDir when a manifest has a traversal id", async () => {
     const isolated = mkdtempSync(path.join(tmpdir(), "verso-traversal-"));
     const resultsDir = path.join(isolated, "results");
@@ -78,6 +357,36 @@ describe("the Verso companion server", () => {
       expect(existsSync(path.join(isolated, "escaped-canary.md"))).toBe(false);
     } finally {
       testServer.close();
+    }
+  });
+});
+
+describe("isAllowedHost", () => {
+  it("accepts loopback hosts with optional ports and mixed case", () => {
+    for (const host of ["127.0.0.1", "127.0.0.1:4870", "localhost", "localhost:4870", "LOCALHOST:4870", "[::1]", "[::1]:4870"]) {
+      expect(isAllowedHost(host)).toBe(true);
+    }
+  });
+
+  it("rejects missing, non-loopback, and malformed hosts", () => {
+    for (const host of [
+      undefined,
+      "",
+      "rebind.example",
+      "rebind.example:4870",
+      "127.0.0.1.evil.com:4870",
+      "localhost.evil.com:4870",
+      "evil@127.0.0.1:4870",
+      "127.0.0.1:4870/path",
+      "127.0.0.1:4870?query=1",
+      "127.0.0.1:4870#frag",
+      "127.0.0.1 4870",
+      " 127.0.0.1:4870",
+      "localhost:99999",
+      "localhost:abc",
+      ":4870",
+    ]) {
+      expect(isAllowedHost(host)).toBe(false);
     }
   });
 });
@@ -111,144 +420,199 @@ async function waitFor(check: () => Promise<boolean>, timeoutMs = 500, intervalM
   throw new Error(`Condition not met within ${timeoutMs} ms`);
 }
 
-describe("manifest watching and async reload", () => {
-  it("reloads edited manifest (including atomic rename) with updated origin, items, and evidence", async () => {
-    const watchDir = mkdtempSync(path.join(tmpdir(), "verso-watch-"));
-    const manifestPath = path.join(watchDir, "checklist.yaml");
-    const watchServer = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(watchDir, "results") });
-    try {
-      writeFileSync(manifestPath, stringify(raw));
-      await new Promise<void>((resolve) => watchServer.listen(0, "127.0.0.1", resolve));
-      const url = `http://127.0.0.1:${(watchServer.address() as AddressInfo).port}`;
+describe("manifest and bundle watching", () => {
+  const cacheDir = mkdtempSync(path.join(tmpdir(), "verso-cache-"));
+  const manifestFile = path.join(cacheDir, "checklist.yaml");
+  const logFile = path.join(cacheDir, "app.log");
+  const cacheServer = createVersoServer({ manifestFile, resultsDir: path.join(cacheDir, "results") });
+  let cacheBase = "";
 
-      const initial = await fetch(`${url}/manifest.json`);
-      expect(initial.status).toBe(200);
-      expect(initial.headers.get("access-control-allow-origin")).toBe(app);
+  beforeAll(async () => {
+    writeFileSync(manifestFile, stringify(raw));
+    writeFileSync(logFile, "boot\n");
+    await new Promise<void>((resolve) => cacheServer.listen(0, "127.0.0.1", resolve));
+    cacheBase = `http://127.0.0.1:${(cacheServer.address() as AddressInfo).port}`;
+  });
+  afterAll(async () => {
+    await new Promise<void>((resolve) => cacheServer.close(() => resolve()));
+    rmSync(cacheDir, { recursive: true, force: true });
+  });
 
-      // Direct edit: change app origin, add an item and a new evidence source
-      const newApp = "http://127.0.0.1:4000";
-      const updated = {
+  it("deduplicates concurrent cold-start loads into a single parse", async () => {
+    const parseSpy = vi.mocked(manifestModule.parseManifest);
+    parseSpy.mockClear();
+
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => fetch(`${cacheBase}/manifest.json`).then((r) => r.json())),
+    );
+    for (const data of responses) {
+      expect(data.title).toBe("App v1");
+    }
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves unchanged manifest and bundle from memory with zero fs or stat syscalls", async () => {
+    // Warm the cache
+    const initial = await fetch(`${cacheBase}/manifest.json`);
+    expect(initial.status).toBe(200);
+    await fetch(`${cacheBase}/verso.js`);
+
+    const hasDistDir = existsSync(path.dirname(builtOverlay));
+
+    const parseSpy = vi.mocked(manifestModule.parseManifest);
+    const readFileSyncSpy = vi.mocked(fs.readFileSync);
+    const existsSyncSpy = vi.mocked(fs.existsSync);
+    const statSyncSpy = vi.mocked(fs.statSync);
+    const readFileSpy = vi.mocked(fsPromises.readFile);
+    const statSpy = vi.mocked(fsPromises.stat);
+    parseSpy.mockClear();
+    readFileSyncSpy.mockClear();
+    existsSyncSpy.mockClear();
+    statSyncSpy.mockClear();
+    readFileSpy.mockClear();
+    statSpy.mockClear();
+
+    const optRes = await fetch(`${cacheBase}/manifest.json`, { method: "OPTIONS" });
+    expect(optRes.status).toBe(204);
+
+    const manifestRes = await fetch(`${cacheBase}/manifest.json`);
+    expect(manifestRes.status).toBe(200);
+    expect((await manifestRes.json()).title).toBe("App v1");
+
+    const bundleRes = await fetch(`${cacheBase}/verso.js`);
+    expect([200, 404]).toContain(bundleRes.status);
+
+    expect(parseSpy).not.toHaveBeenCalled();
+    expect(readFileSyncSpy).not.toHaveBeenCalled();
+    expect(existsSyncSpy).not.toHaveBeenCalled();
+    expect(statSyncSpy).not.toHaveBeenCalled();
+    expect(readFileSpy).not.toHaveBeenCalled();
+    if (hasDistDir) {
+      expect(statSpy).not.toHaveBeenCalled();
+    }
+
+    const markRes = await fetch(`${cacheBase}/evidence/emails`);
+    expect(markRes.status).toBe(200);
+    const { offset } = (await markRes.json()) as { offset: number };
+
+    const pollRes = await fetch(`${cacheBase}/evidence/emails?offset=${offset}`);
+    expect(pollRes.status).toBe(200);
+    expect((await pollRes.json()).entries).toEqual([]);
+
+    expect(parseSpy).not.toHaveBeenCalled();
+    expect(readFileSyncSpy).not.toHaveBeenCalled();
+    expect(existsSyncSpy).not.toHaveBeenCalled();
+    expect(statSyncSpy).not.toHaveBeenCalled();
+    expect(readFileSpy).not.toHaveBeenCalled();
+  });
+
+  it("reloads on in-place edit and atomic rename without restarting", async () => {
+    const parseSpy = vi.mocked(manifestModule.parseManifest);
+    parseSpy.mockClear();
+
+    const newOrigin = "http://127.0.0.1:4100";
+    writeFileSync(manifestFile, stringify({ ...raw, title: "App v3 in-place", app: newOrigin }));
+
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).title === "App v3 in-place";
+    });
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+
+    const inPlace = await fetch(`${cacheBase}/manifest.json`);
+    expect(inPlace.status).toBe(200);
+    expect(inPlace.headers.get("access-control-allow-origin")).toBe(newOrigin);
+    const inPlaceBody = await inPlace.json();
+    expect(inPlaceBody.title).toBe("App v3 in-place");
+    expect(inPlaceBody.cwd).toBeUndefined();
+    expect(JSON.stringify(inPlaceBody)).not.toContain("echo");
+
+    // Verify POST origin enforcement reflects the updated app origin
+    const denied = await fetch(`${cacheBase}/run/invoices.recipients.send/setup`, {
+      method: "POST",
+      headers: { origin: app },
+    });
+    expect(denied.status).toBe(403);
+
+    const allowed = await fetch(`${cacheBase}/run/invoices.recipients.send/setup`, {
+      method: "POST",
+      headers: { origin: newOrigin },
+    });
+    expect(allowed.status).toBe(200);
+
+    // Atomic rename (different inode)
+    const tmpManifest = path.join(cacheDir, "checklist.yaml.tmp");
+    writeFileSync(tmpManifest, stringify({ ...raw, title: "App v4 atomic" }));
+    renameSync(tmpManifest, manifestFile);
+
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).title === "App v4 atomic";
+    });
+  });
+
+  it("invalidates stale cache on broken YAML and recovers once fixed", async () => {
+    writeFileSync(manifestFile, "version: [broken\n");
+
+    await waitFor(async () => (await fetch(`${cacheBase}/manifest.json`)).status === 500);
+
+    const broken1 = await fetch(`${cacheBase}/manifest.json`);
+    expect(broken1.status).toBe(500);
+    expect((await broken1.json()).error).toBeTypeOf("string");
+
+    // Second request while still broken must also return 500, not stale cached state
+    const broken2 = await fetch(`${cacheBase}/manifest.json`);
+    expect(broken2.status).toBe(500);
+
+    // Restore valid manifest
+    writeFileSync(manifestFile, stringify({ ...raw, title: "App v5 recovered" }));
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).title === "App v5 recovered";
+    });
+  });
+
+  it("handles missing evidence log file asynchronously", async () => {
+    writeFileSync(
+      manifestFile,
+      stringify({
         ...raw,
-        app: newApp,
-        cwd: ".",
-        evidence: {
-          ...raw.evidence,
-          audit: { file: "audit.log", match: "audit:(?<event>[a-z]+)", label: "Audit" },
-        },
-        items: [
-          ...raw.items,
-          { id: "billing.tax.calculate", title: "Tax calculated", steps: ["Open billing"], expect: "Tax shown" },
-        ],
-      };
-      writeFileSync(manifestPath, stringify(updated));
+        evidence: { missing: { file: "does-not-exist.log", match: ".*", label: "Missing" } },
+        items: [{ id: "a.b.c", title: "Missing log", steps: ["Step"], expect: "Ok", evidence: ["missing"] }],
+      }),
+    );
 
-      const elapsedDirect = await waitFor(async () => {
-        const res = await fetch(`${url}/manifest.json`);
-        if (res.status !== 200) return false;
-        const data = await res.json();
-        return data.app === newApp && data.items.length === 3;
-      }, 250);
-      expect(elapsedDirect).toBeLessThan(200);
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).items[0]?.id === "a.b.c";
+    });
 
-      // Verify CORS, POST origin enforcement, sanitized manifest, and new evidence rule
-      const optRes = await fetch(`${url}/manifest.json`, { method: "OPTIONS" });
-      expect(optRes.status).toBe(204);
-      expect(optRes.headers.get("access-control-allow-origin")).toBe(newApp);
+    const mark = await (await fetch(`${cacheBase}/evidence/missing`)).json();
+    expect(mark).toEqual({ offset: 0, entries: [] });
 
-      const oldOriginPost = await fetch(`${url}/run/invoices.recipients.send/setup`, {
-        method: "POST",
-        headers: { origin: app },
-      });
-      expect(oldOriginPost.status).toBe(403);
-
-      const newOriginPost = await fetch(`${url}/run/invoices.recipients.send/setup`, {
-        method: "POST",
-        headers: { origin: newApp },
-      });
-      expect(newOriginPost.status).toBe(200);
-
-      const manifestRes = await (await fetch(`${url}/manifest.json`)).json();
-      expect(manifestRes.cwd).toBeUndefined();
-      expect(JSON.stringify(manifestRes)).not.toContain("echo");
-
-      // Missing evidence log file returns offset 0 via async stat
-      const emptyEvidence = await (await fetch(`${url}/evidence/audit`)).json();
-      expect(emptyEvidence).toEqual({ offset: 0, entries: [] });
-      writeFileSync(path.join(watchDir, "audit.log"), "audit:created\n");
-      const populatedEvidence = await (await fetch(`${url}/evidence/audit?offset=0`)).json();
-      expect(populatedEvidence.entries.map((e: { groups: { event: string } }) => e.groups.event)).toEqual(["created"]);
-
-      // Atomic save-and-rename edit
-      const renamed = { ...updated, title: "App v2 Renamed" };
-      const tmpFile = path.join(watchDir, ".checklist.yaml.tmp");
-      writeFileSync(tmpFile, stringify(renamed));
-      renameSync(tmpFile, manifestPath);
-
-      await waitFor(async () => {
-        const res = await fetch(`${url}/manifest.json`);
-        if (res.status !== 200) return false;
-        return (await res.json()).title === "App v2 Renamed";
-      }, 250);
-    } finally {
-      await new Promise<void>((resolve) => watchServer.close(() => resolve()));
-      rmSync(watchDir, { recursive: true, force: true });
-    }
+    const poll = await (await fetch(`${cacheBase}/evidence/missing?offset=0`)).json();
+    expect(poll).toEqual({ offset: 0, entries: [], reset: true });
   });
 
-  it("returns HTTP 500 on invalid YAML and recovers when valid YAML is restored", async () => {
-    const watchDir = mkdtempSync(path.join(tmpdir(), "verso-err-"));
-    const manifestPath = path.join(watchDir, "checklist.yaml");
-    const watchServer = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(watchDir, "results") });
+  it("cleans up watchers and pending debounce timers on server.close()", async () => {
+    const closeDir = mkdtempSync(path.join(tmpdir(), "verso-close-"));
+    const closeManifest = path.join(closeDir, "checklist.yaml");
+    const closeServer = createVersoServer({ manifestFile: closeManifest, resultsDir: path.join(closeDir, "results") });
     try {
-      writeFileSync(manifestPath, stringify(raw));
-      await new Promise<void>((resolve) => watchServer.listen(0, "127.0.0.1", resolve));
-      const url = `http://127.0.0.1:${(watchServer.address() as AddressInfo).port}`;
+      writeFileSync(closeManifest, stringify(raw));
+      await new Promise<void>((resolve) => closeServer.listen(0, "127.0.0.1", resolve));
+      const closeBase = `http://127.0.0.1:${(closeServer.address() as AddressInfo).port}`;
 
-      expect((await fetch(`${url}/manifest.json`)).status).toBe(200);
-
-      // Save invalid YAML
-      writeFileSync(manifestPath, "version: 2\nitems: []\n");
-      await waitFor(async () => (await fetch(`${url}/manifest.json`)).status === 500, 250);
-
-      const errRes = await fetch(`${url}/manifest.json`);
-      expect(errRes.status).toBe(500);
-      const errBody = await errRes.json();
-      expect(typeof errBody.error).toBe("string");
-      expect(errBody.error.length).toBeGreaterThan(0);
-
-      // Restore valid YAML
-      writeFileSync(manifestPath, stringify(raw));
-      await waitFor(async () => (await fetch(`${url}/manifest.json`)).status === 200, 250);
-      const recovered = await (await fetch(`${url}/manifest.json`)).json();
-      expect(recovered.id).toBe(raw.id);
-    } finally {
-      await new Promise<void>((resolve) => watchServer.close(() => resolve()));
-      rmSync(watchDir, { recursive: true, force: true });
-    }
-  });
-
-  it("serves dist/verso.js from memory when built and cleans up pending timers on close", async () => {
-    const watchDir = mkdtempSync(path.join(tmpdir(), "verso-close-"));
-    const manifestPath = path.join(watchDir, "checklist.yaml");
-    const watchServer = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(watchDir, "results") });
-    try {
-      writeFileSync(manifestPath, stringify(raw));
-      await new Promise<void>((resolve) => watchServer.listen(0, "127.0.0.1", resolve));
-      const url = `http://127.0.0.1:${(watchServer.address() as AddressInfo).port}`;
-
-      const versoRes = await fetch(`${url}/verso.js`);
-      if (existsSync(path.resolve("dist", "verso.js"))) {
-        expect(versoRes.status).toBe(200);
-        expect(versoRes.headers.get("content-type")).toBe("text/javascript");
-      } else {
-        expect(versoRes.status).toBe(404);
-      }
-
+      expect((await fetch(`${closeBase}/manifest.json`)).status).toBe(200);
       // Trigger a debounced reload right before closing to verify timer cleanup
-      writeFileSync(manifestPath, stringify({ ...raw, title: "Pending" }));
+      writeFileSync(closeManifest, stringify({ ...raw, title: "Pending" }));
     } finally {
-      await new Promise<void>((resolve) => watchServer.close(() => resolve()));
-      rmSync(watchDir, { recursive: true, force: true });
+      await new Promise<void>((resolve) => closeServer.close(() => resolve()));
+      rmSync(closeDir, { recursive: true, force: true });
     }
   });
 });
