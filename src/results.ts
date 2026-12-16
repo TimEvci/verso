@@ -20,6 +20,9 @@ export function castVote(records: Records, item: Item, vote: Vote, note: string 
   if (vote === "fail" && !trimmed) {
     throw new NoteRequired("A failed check needs a note that says what is wrong.");
   }
+  if (vote === "skip" && skipBlocks(item) && !trimmed) {
+    throw new NoteRequired("Skipping this check blocks the release and needs a note.");
+  }
   return {
     ...records,
     [item.id]: { vote, hash: item.hash, note: trimmed || undefined, at: now.toISOString() },

@@ -174,14 +174,15 @@ ui-drawer-handle button::after { content: ""; position: absolute; left: 12px; ri
 .verdict { --tone: var(--pass); }
 .verdict.fail, .verdict.skip.blocked, .finished.fail { --tone: var(--fail); }
 .verdict.skip { --tone: var(--skip); }
-.finished { --tone: var(--pass); align-items: center; margin: 2px 12px 6px; padding: 10px 10px 10px 12px; }
+.finished { --tone: var(--pass); align-items: center; flex-wrap: wrap; margin: 2px 12px 6px; padding: 10px 10px 10px 12px; }
 .verdict .status, .finished .status { padding-top: 1px; }
 .verdict strong, .finished strong { color: var(--text); font-weight: 600; }
 .verdict-text { display: grid; gap: 2px; }
 .verdict-warn { color: var(--fail); }
 .verdict-note { color: var(--text); }
-.finished-text { flex: 1; display: grid; gap: 1px; }
+.finished-text { flex: 1; min-width: 140px; display: grid; gap: 1px; }
 .finished-text span { color: var(--text-3); font-size: 11.5px; }
+.finished-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (prefers-reduced-motion: reduce) { .row.pop .status { animation: none; } .launcher, .launcher-label, .ring, .switch, .switch-thumb { transition: none; } }
 .row-meta { color: var(--text-3); font: 11.5px var(--mono); }
 .status { display: grid; place-items: center; color: var(--text-3); }
