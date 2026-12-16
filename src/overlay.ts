@@ -189,16 +189,14 @@ export class VersoOverlay extends HTMLElement {
   private saved!: Saved;
   private prefs: Prefs = loadPrefs();
   private evidence: { [key: string]: EvidenceEntry[] } = {};
-  private cursors: { [key: string]: number } = {};
-  private evidenceGen = 0;
-  private refreshingGen = -1;
   private drafts: { [itemId: string]: string } = {};
   private busy = "";
   private output = "";
   private error = "";
   private help = false;
   private popped = "";
-  private poll?: ReturnType<typeof setInterval>;
+  private evidenceStream?: EventSource;
+  private streamToken = 0;
   private focusFrame = 0;
   private lastView?: { itemId: string; mode: ViewMode };
   private root = this.attachShadow({ mode: "open" });
@@ -233,12 +231,11 @@ export class VersoOverlay extends HTMLElement {
       if (target.matches("textarea[data-note]")) this.drafts[this.item.id] = (target as HTMLTextAreaElement).value;
     });
     document.addEventListener("keydown", this.onKey, true);
-    this.poll = setInterval(() => this.refreshEvidence(), 2000);
-    await this.refreshEvidence();
+    await this.connectEvidence();
   }
 
   disconnectedCallback() {
-    clearInterval(this.poll);
+    this.closeEvidenceStream();
     if (this.focusFrame) {
       cancelAnimationFrame(this.focusFrame);
       this.focusFrame = 0;
@@ -431,63 +428,86 @@ export class VersoOverlay extends HTMLElement {
     return `${this.item.id}:${source}`;
   }
 
-  private async markEvidence() {
-    const gen = ++this.evidenceGen;
-    this.cursors = {};
+  private closeEvidenceStream() {
+    this.streamToken++;
+    this.evidenceStream?.close();
+    this.evidenceStream = undefined;
+  }
+
+  private async fetchMarkOffsets(token: number): Promise<boolean> {
     for (const source of this.item.evidence) {
       const response = await fetch(`${this.server}/evidence/${source}`);
-      if (gen !== this.evidenceGen) return;
+      if (token !== this.streamToken) return false;
       const { offset } = (await response.json()) as { offset: number };
-      if (gen !== this.evidenceGen) return;
+      if (token !== this.streamToken) return false;
       this.saved.offsets[this.offsetKey(source)] = offset;
-      this.cursors[source] = offset;
       this.evidence[source] = [];
     }
     this.persist();
+    return true;
   }
 
-  private async refreshEvidence() {
-    if (!this.manifest || this.item.evidence.length === 0) return;
-    const gen = this.evidenceGen;
-    if (this.refreshingGen === gen) return;
-    this.refreshingGen = gen;
-    let changed = false;
-    try {
-      for (const source of this.item.evidence) {
-        const savedOffset = this.saved.offsets[this.offsetKey(source)];
-        if (savedOffset === undefined) {
-          await this.markEvidence();
-          return;
-        }
-        const cursor = this.cursors[source] ?? savedOffset;
-        const response = await fetch(`${this.server}/evidence/${source}?offset=${cursor}`);
-        if (gen !== this.evidenceGen) return;
-        const {
-          offset: nextOffset,
-          entries,
-          reset = false,
-        } = (await response.json()) as {
-          offset: number;
-          entries: EvidenceEntry[];
-          reset?: boolean;
-        };
-        if (gen !== this.evidenceGen) return;
-        this.cursors[source] = nextOffset;
-        const previous = this.evidence[source] ?? [];
-        if (reset || nextOffset < cursor) {
-          if (!entriesEqual(previous, entries)) {
-            this.evidence[source] = entries;
-            changed = true;
-          }
-        } else if (entries.length > 0) {
-          this.evidence[source] = [...previous, ...entries];
-          changed = true;
-        }
-      }
-      if (changed && gen === this.evidenceGen) this.renderEvidence();
-    } finally {
-      if (this.refreshingGen === gen) this.refreshingGen = -1;
+  private async markEvidence() {
+    this.closeEvidenceStream();
+    const token = this.streamToken;
+    if (!(await this.fetchMarkOffsets(token))) return;
+    this.renderEvidence();
+    await this.connectEvidence();
+  }
+
+  private async connectEvidence() {
+    this.closeEvidenceStream();
+    if (!this.manifest || this.item.evidence.length === 0 || typeof EventSource === "undefined") return;
+    const token = this.streamToken;
+
+    const needsMark = this.item.evidence.some((source) => this.saved.offsets[this.offsetKey(source)] === undefined);
+    if (needsMark) {
+      if (!(await this.fetchMarkOffsets(token))) return;
     }
+    if (token !== this.streamToken) return;
+
+    const params = new URLSearchParams();
+    for (const source of this.item.evidence) {
+      const offset = this.saved.offsets[this.offsetKey(source)] ?? 0;
+      params.append("source", `${source}:${offset}`);
+    }
+
+    const stream = new EventSource(`${this.server}/evidence/stream?${params.toString()}`);
+    this.evidenceStream = stream;
+
+    stream.addEventListener("snapshot", (event) => {
+      if (token !== this.streamToken) return;
+      const { source, entries } = JSON.parse((event as MessageEvent<string>).data) as {
+        source: string;
+        entries: EvidenceEntry[];
+      };
+      this.evidence[source] = entries;
+      this.renderEvidence();
+    });
+
+    stream.addEventListener("append", (event) => {
+      if (token !== this.streamToken) return;
+      const { source, entries } = JSON.parse((event as MessageEvent<string>).data) as {
+        source: string;
+        entries: EvidenceEntry[];
+      };
+      if (entries.length === 0) return;
+      this.evidence[source] = [...(this.evidence[source] ?? []), ...entries];
+      this.renderEvidence();
+    });
+
+    stream.addEventListener("reset", (event) => {
+      if (token !== this.streamToken) return;
+      const { source, entries } = JSON.parse((event as MessageEvent<string>).data) as {
+        source: string;
+        entries: EvidenceEntry[];
+      };
+      const previous = this.evidence[source] ?? [];
+      if (!entriesEqual(previous, entries)) {
+        this.evidence[source] = entries;
+        this.renderEvidence();
+      }
+    });
   }
 
   private async runCommand(commandId: string, kind: "setup" | "action") {
@@ -542,7 +562,7 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private go(index: number, focus = false, detail?: boolean) {
-    this.evidenceGen++;
+    this.closeEvidenceStream();
     this.saved.current = index;
     if (detail !== undefined) {
       this.saved.detail = detail;
@@ -551,11 +571,10 @@ export class VersoOverlay extends HTMLElement {
     this.output = "";
     this.error = "";
     this.evidence = {};
-    this.cursors = {};
     this.persist();
     this.render();
     if (focus) this.focusCurrentRow();
-    void this.refreshEvidence();
+    void this.connectEvidence();
   }
 
   private navigate(href: string) {
@@ -593,7 +612,7 @@ export class VersoOverlay extends HTMLElement {
     if (action === "vote") this.vote(value as Vote);
     if (action === "setup") void this.runCommand(value, "setup");
     if (action === "action") void this.runCommand(value, "action");
-    if (action === "mark") void this.markEvidence().then(() => this.renderEvidence());
+    if (action === "mark") void this.markEvidence();
     if (action === "copy") void this.results("copy");
     if (action === "save") void this.results("save");
     if (action === "help") this.perform({ type: "help" });

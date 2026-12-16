@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, readFileSync } from "node:fs";
+import { createReadStream, type FSWatcher, readFileSync, watch } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -12,6 +12,7 @@ import { validateEvidenceRegex } from "./regex";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMMAND_TIMEOUT_MS = 180_000;
+const WATCH_DEBOUNCE_MS = 30;
 export const MAX_EVIDENCE_BYTES = 256 * 1024;
 export const MAX_EVIDENCE_LINE_LENGTH = 16 * 1024;
 export const MAX_EVIDENCE_TIME_MS = 200;
@@ -68,13 +69,37 @@ const sameStat = (a: FileStatKey, b: FileStatKey) => a.mtimeMs === b.mtimeMs && 
 
 const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
-async function fileSize(file: string): Promise<number | undefined> {
+async function fileStat(file: string): Promise<{ size: number; ino: number } | undefined> {
   try {
-    return (await stat(file)).size;
+    const stats = await stat(file);
+    return { size: stats.size, ino: stats.ino };
   } catch (error) {
     if (isEnoent(error)) return undefined;
     throw error;
   }
+}
+
+async function fileSize(file: string): Promise<number | undefined> {
+  return (await fileStat(file))?.size;
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function nearestExistingDir(filePath: string): Promise<string> {
+  let dir = path.dirname(filePath);
+  while (!(await pathExists(dir))) {
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return dir;
 }
 
 function sanitizeManifest(manifest: Manifest) {
@@ -99,26 +124,32 @@ export interface EvidenceEntry {
   groups: Record<string, string>;
 }
 
-export async function readEvidence(
+async function readEvidenceInternal(
   file: string,
-  match: string,
+  match: string | RegExp,
   offset: number,
-): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
-  const size = await fileSize(file);
-  if (size === undefined) return { offset: 0, entries: [], reset: true };
+): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean; ino?: number }> {
+  const stats = await fileStat(file);
+  if (stats === undefined) return { offset: 0, entries: [], reset: true };
+  const { size, ino } = stats;
   const reset = offset > size;
   const start = reset ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
-  if (start >= size) return { offset: size, entries: [], reset };
+  if (start >= size) return { offset: size, entries: [], reset, ino };
   const chunks: Buffer[] = [];
   for await (const chunk of createReadStream(file, { start, end: size - 1 })) {
     chunks.push(chunk as Buffer);
   }
-  const check = validateEvidenceRegex(match);
-  if (!check.ok) throw new Error(check.reason);
+  let pattern: RegExp;
+  if (typeof match === "string") {
+    const check = validateEvidenceRegex(match);
+    if (!check.ok) throw new Error(check.reason);
+    pattern = new RegExp(match);
+  } else {
+    pattern = match;
+  }
   const buffer = Buffer.concat(chunks);
   const lastNewline = buffer.lastIndexOf(0x0a);
-  if (lastNewline === -1) return { offset: start, entries: [], reset };
-  const pattern = new RegExp(match);
+  if (lastNewline === -1) return { offset: start, entries: [], reset, ino };
   const entries: EvidenceEntry[] = [];
   const lines = buffer.subarray(0, lastNewline).toString("utf8").split("\n");
   const startedAt = performance.now();
@@ -133,7 +164,65 @@ export async function readEvidence(
     );
     entries.push({ line, text: found[0], groups });
   }
-  return { offset: start + lastNewline + 1, entries, reset };
+  return { offset: start + lastNewline + 1, entries, reset, ino };
+}
+
+export async function readEvidence(
+  file: string,
+  match: string,
+  offset: number,
+): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
+  const { offset: nextOffset, entries, reset } = await readEvidenceInternal(file, match, offset);
+  return { offset: nextOffset, entries, reset };
+}
+
+interface StreamSourceState {
+  name: string;
+  file: string;
+  pattern: RegExp;
+  cursor: number;
+  ino?: number;
+}
+
+function sendSse(response: ServerResponse, event: string, payload: unknown) {
+  if (response.writableEnded || response.destroyed) return;
+  response.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+}
+
+function parseStreamSources(
+  url: URL,
+  manifest: Manifest,
+  baseDir: string,
+): { ok: true; sources: StreamSourceState[] } | { ok: false; status: number; error: string } {
+  const rawParams = url.searchParams.getAll("source");
+  if (rawParams.length === 0) {
+    return { ok: false, status: 400, error: "At least one evidence source is required" };
+  }
+  const seen = new Set<string>();
+  const sources: StreamSourceState[] = [];
+  for (const param of rawParams) {
+    const colon = param.indexOf(":");
+    const name = (colon >= 0 ? param.slice(0, colon) : param).trim();
+    const rawOffset = colon >= 0 ? param.slice(colon + 1) : "0";
+    if (!name || seen.has(name)) continue;
+    const def = manifest.evidence[name];
+    if (!def) return { ok: false, status: 404, error: `No such evidence source: ${name}` };
+    const check = validateEvidenceRegex(def.match);
+    if (!check.ok) return { ok: false, status: 400, error: check.reason };
+    const parsedOffset = Number(rawOffset);
+    const cursor = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+    seen.add(name);
+    sources.push({
+      name,
+      file: path.resolve(baseDir, def.file),
+      pattern: new RegExp(def.match),
+      cursor,
+    });
+  }
+  if (sources.length === 0) {
+    return { ok: false, status: 400, error: "At least one evidence source is required" };
+  }
+  return { ok: true, sources };
 }
 
 function runCommand(command: string, cwd: string) {
@@ -328,7 +417,8 @@ export function createVersoServer({
     return promise;
   }
 
-  return createServer(async (request: IncomingMessage, response: ServerResponse) => {
+  const activeStreams = new Set<() => void>();
+  const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     if (!isAllowedHost(request.headers.host)) {
       response.writeHead(403, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: "Forbidden host" }));
@@ -381,6 +471,177 @@ export function createVersoServer({
       response.end(snapshot.sanitizedJson);
       return;
     }
+    if (request.method === "GET" && url.pathname === "/evidence/stream") {
+      const parsed = parseStreamSources(url, manifest, baseDir);
+      if (!parsed.ok) return send(parsed.status, { error: parsed.error });
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+        ...cors,
+      });
+      response.flushHeaders?.();
+
+      let closed = false;
+      const watchers = new Map<
+        string,
+        {
+          watcher?: FSWatcher;
+          timer?: ReturnType<typeof setTimeout>;
+          attachGen: number;
+          reading: boolean;
+          pending: boolean;
+        }
+      >();
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        activeStreams.delete(cleanup);
+        for (const entry of watchers.values()) {
+          if (entry.timer) clearTimeout(entry.timer);
+          entry.watcher?.close();
+          entry.watcher = undefined;
+        }
+        watchers.clear();
+        if (!response.writableEnded) response.end();
+      };
+
+      activeStreams.add(cleanup);
+      request.on("close", cleanup);
+      response.on("close", cleanup);
+      response.on("error", cleanup);
+
+      const byFile = new Map<string, StreamSourceState[]>();
+      for (const source of parsed.sources) {
+        const list = byFile.get(source.file) ?? [];
+        list.push(source);
+        byFile.set(source.file, list);
+      }
+
+      const processFile = async (filePath: string, sources: StreamSourceState[], isSnapshot: boolean) => {
+        const state = watchers.get(filePath);
+        if (!state || closed) return;
+        if (state.reading) {
+          state.pending = true;
+          return;
+        }
+        state.reading = true;
+        try {
+          for (const source of sources) {
+            if (closed) return;
+            const prevIno = source.ino;
+            let result = await readEvidenceInternal(source.file, source.pattern, source.cursor);
+            if (closed) return;
+            if (isSnapshot) {
+              source.cursor = result.offset;
+              source.ino = result.ino;
+              sendSse(response, "snapshot", { source: source.name, offset: result.offset, entries: result.entries });
+              continue;
+            }
+            const replaced = prevIno !== undefined && result.ino !== undefined && result.ino !== prevIno;
+            if (replaced && !result.reset && source.cursor > 0) {
+              result = await readEvidenceInternal(source.file, source.pattern, 0);
+              if (closed) return;
+            }
+            if (replaced || result.reset) {
+              const unchangedEmpty =
+                !replaced &&
+                result.entries.length === 0 &&
+                result.offset === 0 &&
+                source.cursor === 0 &&
+                prevIno === undefined;
+              source.cursor = result.offset;
+              source.ino = result.ino;
+              if (!unchangedEmpty) {
+                sendSse(response, "reset", { source: source.name, offset: result.offset, entries: result.entries });
+              }
+            } else {
+              source.cursor = result.offset;
+              source.ino = result.ino;
+              if (result.entries.length > 0) {
+                sendSse(response, "append", { source: source.name, offset: result.offset, entries: result.entries });
+              }
+            }
+          }
+        } finally {
+          state.reading = false;
+          if (state.pending && !closed) {
+            state.pending = false;
+            void processFile(filePath, sources, false);
+          }
+        }
+      };
+
+      const schedule = (filePath: string, sources: StreamSourceState[]) => {
+        const state = watchers.get(filePath);
+        if (!state || closed) return;
+        if (state.timer) clearTimeout(state.timer);
+        state.timer = setTimeout(() => {
+          state.timer = undefined;
+          void processFile(filePath, sources, false);
+        }, WATCH_DEBOUNCE_MS);
+      };
+
+      const attachWatcher = async (filePath: string, sources: StreamSourceState[]) => {
+        const state = watchers.get(filePath);
+        if (!state || closed) return;
+        const gen = ++state.attachGen;
+        state.watcher?.close();
+        state.watcher = undefined;
+
+        const targetExists = await pathExists(filePath);
+        if (closed || state.attachGen !== gen) return;
+        const watchTarget = targetExists ? filePath : await nearestExistingDir(filePath);
+        if (closed || state.attachGen !== gen) return;
+        const watchingFile = targetExists;
+        try {
+          const watcher = watch(watchTarget, (eventType) => {
+            if (closed || state.attachGen !== gen) return;
+            if (watchingFile) {
+              if (eventType === "rename") {
+                void attachWatcher(filePath, sources);
+              }
+              schedule(filePath, sources);
+            } else {
+              void (async () => {
+                if (closed || state.attachGen !== gen) return;
+                if (await pathExists(filePath)) {
+                  if (closed || state.attachGen !== gen) return;
+                  void attachWatcher(filePath, sources);
+                  schedule(filePath, sources);
+                } else if ((await nearestExistingDir(filePath)) !== watchTarget) {
+                  if (closed || state.attachGen !== gen) return;
+                  void attachWatcher(filePath, sources);
+                }
+              })();
+            }
+          });
+          watcher.on("error", () => {
+            if (closed || state.attachGen !== gen) return;
+            void attachWatcher(filePath, sources);
+            schedule(filePath, sources);
+          });
+          if (closed || state.attachGen !== gen) {
+            watcher.close();
+            return;
+          }
+          state.watcher = watcher;
+        } catch {
+          if (!closed && watchingFile && state.attachGen === gen) {
+            void attachWatcher(filePath, sources);
+          }
+        }
+      };
+
+      for (const filePath of byFile.keys()) {
+        watchers.set(filePath, { attachGen: 0, reading: false, pending: false });
+      }
+      await Promise.all([...byFile.entries()].map(([filePath, sources]) => attachWatcher(filePath, sources)));
+      if (closed) return;
+      await Promise.all([...byFile.entries()].map(([filePath, sources]) => processFile(filePath, sources, true)));
+      return;
+    }
     const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
     if (request.method === "GET" && evidence) {
       const source = manifest.evidence[evidence[1]];
@@ -418,6 +679,10 @@ export function createVersoServer({
     }
     send(404, { error: "Not found" });
   });
+  server.on("close", () => {
+    for (const cleanup of [...activeStreams]) cleanup();
+  });
+  return server;
 }
 
 function arg(name: string, fallback?: string): string {

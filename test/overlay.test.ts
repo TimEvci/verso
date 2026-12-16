@@ -1,11 +1,6 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options { "url": "http://127.0.0.1:3000/" }
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { stringify } from "yaml";
 import { type Manifest, parseManifest } from "../src/manifest";
 import {
   ago,
@@ -20,7 +15,6 @@ import {
   VersoOverlay,
 } from "../src/overlay";
 import { castVote, type Records } from "../src/results";
-import { createVersoServer } from "../src/serve";
 import { hash, raw } from "./fixtures";
 
 if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
@@ -51,35 +45,6 @@ const MANIFEST: Manifest = {
       tags: [],
       evidence: [],
       hash: "hash-2",
-      actions: [],
-    },
-  ],
-};
-
-const manifestFixture = {
-  version: 1,
-  id: "app-v1",
-  title: "App v1",
-  repo: "Owner/app",
-  app: "http://127.0.0.1:3000",
-  evidence: { emails: { file: "app.log", match: 'Sending Email to: (?<to>[^"\\s]+)', label: "Emails" } },
-  items: [
-    {
-      id: "invoices.recipients.send",
-      title: "Extra recipients get the invoice",
-      tags: ["money"],
-      steps: ["Send invoice"],
-      expect: "Two emails",
-      evidence: ["emails"],
-      actions: [],
-    },
-    {
-      id: "campaigns.unarchive.reconcile",
-      title: "Unarchive releases payouts",
-      tags: [],
-      steps: ["Unarchive"],
-      expect: "Released",
-      evidence: [],
       actions: [],
     },
   ],
@@ -796,293 +761,240 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
   });
 });
 
-describe("incremental evidence polling", () => {
-  const mounted: Array<{ disconnectedCallback: () => void }> = [];
+class MockEventSource extends EventTarget {
+  static instances: MockEventSource[] = [];
+  readonly url: string;
+  closed = false;
 
+  constructor(url: string) {
+    super();
+    this.url = url;
+    MockEventSource.instances.push(this);
+  }
+
+  emit(type: string, data: unknown) {
+    this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+  }
+
+  close() {
+    this.closed = true;
+  }
+}
+
+const SSE_MANIFEST = {
+  version: 1,
+  id: "sse-test-v1",
+  title: "SSE Test",
+  app: "http://127.0.0.1:3000",
+  evidence: {
+    webhooks: { file: "app.log", match: "webhook (?<event>\\S+)", label: "Webhooks" },
+    orders: { file: "app.log", match: "order (?<id>\\d+)", label: "Orders" },
+  },
+  items: [
+    {
+      id: "item.multi",
+      title: "Multi-source check",
+      tags: [],
+      steps: ["Trigger action"],
+      expect: "Both sources update",
+      evidence: ["webhooks", "orders"],
+      actions: [],
+      hash: "h1",
+    },
+    {
+      id: "item.single",
+      title: "Single-source check",
+      tags: [],
+      steps: ["Trigger order"],
+      expect: "Order updates",
+      evidence: ["orders"],
+      actions: [],
+      hash: "h2",
+    },
+    {
+      id: "item.none",
+      title: "No-evidence check",
+      tags: [],
+      steps: ["Inspect page"],
+      expect: "Looks good",
+      evidence: [],
+      actions: [],
+      hash: "h3",
+    },
+  ],
+};
+
+describe("VersoOverlay SSE lifecycle", () => {
   afterEach(() => {
-    while (mounted.length) mounted.pop()?.disconnectedCallback();
     document.body.innerHTML = "";
     localStorage.clear();
-    vi.unstubAllGlobals();
+    MockEventSource.instances = [];
     vi.restoreAllMocks();
-    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
-  function setAppUrl() {
-    (window as unknown as { happyDOM?: { setURL: (url: string) => void } }).happyDOM?.setURL("http://127.0.0.1:3000/");
-  }
-
-  async function mountOverlay(server: string) {
-    setAppUrl();
-    localStorage.setItem(
-      "verso:app-v1",
-      JSON.stringify({
-        records: {},
-        vars: {},
-        offsets: { "invoices.recipients.send:emails": 10 },
-        current: 0,
-        detail: true,
-      }),
-    );
-    const el = document.createElement("verso-overlay") as HTMLElement & {
-      connectedCallback: () => Promise<void>;
-      disconnectedCallback: () => void;
-      refreshEvidence: () => Promise<void>;
-      markEvidence: () => Promise<void>;
-      go: (index: number, focus?: boolean) => void;
-    };
-    el.setAttribute("server", server);
-    mounted.push(el);
-    await el.connectedCallback();
-    return el;
-  }
-
-  function evidenceItems(el: HTMLElement): string[] {
-    return Array.from(el.shadowRoot?.querySelectorAll("[data-evidence] li") ?? []).map((li) => li.textContent ?? "");
-  }
-
-  it("advances the in-memory cursor on polls without mutating localStorage or rewriting DOM when idle", async () => {
-    const urls: string[] = [];
-    let poll = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string | URL) => {
-        const url = String(input);
-        urls.push(url);
-        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
-        poll++;
-        if (poll === 1) {
-          return jsonResponse({
-            offset: 50,
-            entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }],
-            reset: false,
-          });
-        }
-        if (poll === 2) {
-          return jsonResponse({ offset: 50, entries: [], reset: false });
-        }
-        return jsonResponse({
-          offset: 95,
-          entries: [{ text: "Sending Email to: bob", groups: { to: "bob" } }],
-          reset: false,
-        });
-      }),
-    );
-
-    const el = await mountOverlay("http://127.0.0.1:4870");
-    expect(evidenceItems(el)).toEqual(["alice"]);
-    expect(urls).toEqual(["http://127.0.0.1:4870/manifest.json", "http://127.0.0.1:4870/evidence/emails?offset=10"]);
-
-    const stringifySpy = vi.spyOn(JSON, "stringify");
-    const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
-    const initialLi = panel.querySelector("li");
-
-    // Idle poll: uses cursor 50, zero JSON.stringify calls, zero DOM rewrites
-    await el.refreshEvidence();
-    expect(urls.at(-1)).toBe("http://127.0.0.1:4870/evidence/emails?offset=50");
-    expect(stringifySpy).not.toHaveBeenCalled();
-    expect(panel.querySelector("li")).toBe(initialLi);
-
-    // Append poll: uses cursor 50, appends bob in order without JSON.stringify
-    await el.refreshEvidence();
-    expect(urls.at(-1)).toBe("http://127.0.0.1:4870/evidence/emails?offset=50");
-    expect(stringifySpy).not.toHaveBeenCalled();
-    expect(evidenceItems(el)).toEqual(["alice", "bob"]);
-
-    // Saved mark offset in localStorage remains immutable (10)
-    const saved = JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}");
-    expect(saved.offsets["invoices.recipients.send:emails"]).toBe(10);
-  });
-
-  it("replaces stale entries on reset and skips DOM rewrite when already empty", async () => {
-    let poll = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string | URL) => {
-        const url = String(input);
-        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
-        poll++;
-        if (poll === 1) {
-          return jsonResponse({
-            offset: 80,
-            entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }],
-            reset: false,
-          });
-        }
-        if (poll === 2) {
-          return jsonResponse({
-            offset: 30,
-            entries: [{ text: "Sending Email to: fresh", groups: { to: "fresh" } }],
-            reset: true,
-          });
-        }
-        return jsonResponse({ offset: 0, entries: [], reset: true });
-      }),
-    );
-
-    const el = await mountOverlay("http://127.0.0.1:4870");
-    expect(evidenceItems(el)).toEqual(["alice"]);
-
-    // Truncated with new entry
-    await el.refreshEvidence();
-    expect(evidenceItems(el)).toEqual(["fresh"]);
-
-    // Deleted file -> clears to waiting state
-    await el.refreshEvidence();
-    expect(evidenceItems(el)).toEqual(["Waiting for the app"]);
-
-    // Still deleted -> reset=true with [] should not rewrite DOM
-    const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
-    const waitingLi = panel.querySelector("li");
-    await el.refreshEvidence();
-    expect(panel.querySelector("li")).toBe(waitingLi);
-  });
-
-  it("resets cursors and discards stale in-flight poll responses when switching items or clearing", async () => {
-    const urls: string[] = [];
-    const pending = deferred<Response>();
-    let evidenceCall = 0;
-
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string | URL) => {
-        const url = String(input);
-        urls.push(url);
-        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
-        if (url.endsWith("/evidence/emails")) return jsonResponse({ offset: 200, entries: [] });
-        evidenceCall++;
-        if (evidenceCall === 1) {
-          return jsonResponse({
-            offset: 60,
-            entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }],
-            reset: false,
-          });
-        }
-        if (evidenceCall === 2) {
-          return pending.promise;
-        }
-        return jsonResponse({
-          offset: 90,
-          entries: [
-            { text: "Sending Email to: alice", groups: { to: "alice" } },
-            { text: "Sending Email to: bob", groups: { to: "bob" } },
-          ],
-          reset: false,
-        });
-      }),
-    );
-
-    const el = await mountOverlay("http://127.0.0.1:4870");
-    expect(evidenceItems(el)).toEqual(["alice"]);
-
-    // Start a slow poll on item 0 (cursor=60), then switch to item 1 before it finishes
-    const slowPoll = el.refreshEvidence();
-    el.go(1);
-    pending.resolve(
-      jsonResponse({
-        offset: 75,
-        entries: [{ text: "Sending Email to: stale", groups: { to: "stale" } }],
-        reset: false,
-      }),
-    );
-    await slowPoll;
-
-    // Return to item 0 -> cursor was cleared, so it replays from saved mark offset 10
-    el.go(0);
-    await flushMicrotasks();
-    expect(urls.at(-1)).toBe("http://127.0.0.1:4870/evidence/emails?offset=10");
-    expect(evidenceItems(el)).toEqual(["alice", "bob"]);
-
-    // Clear (markEvidence) updates both saved mark offset and cursor to 200
-    await el.markEvidence();
-    const saved = JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}");
-    expect(saved.offsets["invoices.recipients.send:emails"]).toBe(200);
-  });
-
-  it("transfers only deltas across 10 consecutive polls against the real companion server", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "verso-e2e-"));
-    const log = path.join(dir, "app.log");
-    const manifestPath = path.join(dir, "checklist.yaml");
-    writeFileSync(manifestPath, stringify(raw));
-    writeFileSync(log, "boot\n");
-    const server = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(dir, "results") });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-
-    try {
-      // Seed 20 matching lines after mark offset 5 ("boot\n")
-      for (let i = 0; i < 20; i++) {
-        appendFileSync(log, `{"message":"📧 Sending Email to: user${i}@example.com"}\n`);
-      }
-
-      const realFetch = globalThis.fetch.bind(globalThis);
-      const evidenceSizes: number[] = [];
-      const evidenceUrls: string[] = [];
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async (input: string | URL, init?: RequestInit) => {
-          const url = String(input);
-          const response = await realFetch(input, init);
-          if (url.includes("/evidence/emails?offset=")) {
-            const text = await response.text();
-            evidenceUrls.push(url);
-            evidenceSizes.push(Buffer.byteLength(text, "utf8"));
-            return { ok: response.ok, status: response.status, json: async () => JSON.parse(text) } as Response;
-          }
-          return response;
-        }),
-      );
-
-      setAppUrl();
-      localStorage.setItem(
-        "verso:app-v1",
-        JSON.stringify({
-          records: {},
-          vars: {},
-          offsets: { "invoices.recipients.send:emails": 5 },
-          current: 0,
-          detail: true,
-        }),
-      );
-
-      const el = document.createElement("verso-overlay") as HTMLElement & {
-        connectedCallback: () => Promise<void>;
-        disconnectedCallback: () => void;
-        refreshEvidence: () => Promise<void>;
-      };
-      el.setAttribute("server", base);
-      mounted.push(el);
-      await el.connectedCallback();
-      expect(evidenceSizes.length).toBe(1);
-
-      // Run 9 more idle polls (total 10 consecutive polls)
-      for (let i = 0; i < 9; i++) {
-        await el.refreshEvidence();
-      }
-
-      expect(evidenceSizes.length).toBe(10);
-      const initialBytes = evidenceSizes[0];
-      const idleBytes = evidenceSizes.slice(1);
-      expect(initialBytes).toBeGreaterThan(1000);
-      // Every idle poll should transfer only the minimal empty JSON payload (< 64 bytes)
-      for (const size of idleBytes) {
-        expect(size).toBeLessThan(64);
-      }
-      // First poll uses mark offset 5; subsequent polls advance past 5
-      expect(evidenceUrls[0]).toContain("offset=5");
-      for (const url of evidenceUrls.slice(1)) {
-        expect(url).not.toContain("offset=5");
-      }
-
-      // Append a new matching line -> only the delta transfers and appends in order
-      appendFileSync(log, '{"message":"📧 Sending Email to: late@example.com"}\n');
-      await el.refreshEvidence();
-      expect(evidenceSizes.at(-1)).toBeLessThan(200);
-      expect(evidenceItems(el).at(-1)).toBe("late@example.com");
-      expect(evidenceItems(el).length).toBe(21);
-    } finally {
-      server.close();
-      rmSync(dir, { recursive: true, force: true });
+  function setupOverlay(
+    initialOffsets?: Record<string, number>,
+    markResponseOffsets: Record<string, number> = { webhooks: 10, orders: 20 },
+    customMarkHandler?: (source: string) => Promise<Response>,
+  ) {
+    (window as unknown as { happyDOM?: { setURL(url: string): void } }).happyDOM?.setURL("http://127.0.0.1:3000/");
+    if (!("showPopover" in HTMLElement.prototype)) {
+      Object.defineProperty(HTMLElement.prototype, "showPopover", { value: () => {}, configurable: true });
+      Object.defineProperty(HTMLElement.prototype, "hidePopover", { value: () => {}, configurable: true });
     }
+    if (initialOffsets) {
+      localStorage.setItem(
+        `verso:${SSE_MANIFEST.id}`,
+        JSON.stringify({ records: {}, vars: {}, offsets: initialOffsets, current: 0, detail: true }),
+      );
+    }
+    vi.stubGlobal("EventSource", MockEventSource);
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/manifest.json")) {
+        return jsonResponse(SSE_MANIFEST);
+      }
+      const match = url.match(/\/evidence\/([\w-]+)$/);
+      if (match) {
+        if (customMarkHandler) return customMarkHandler(match[1]);
+        const offset = markResponseOffsets[match[1]] ?? 0;
+        return jsonResponse({ offset, entries: [] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+
+    const el = document.createElement("verso-overlay") as VersoOverlay;
+    el.setAttribute("server", "http://127.0.0.1:4870");
+    document.body.append(el);
+    return { el, fetchMock, intervalSpy };
+  }
+
+  it("opens one multiplexed EventSource without polling and handles snapshot, append, and reset", async () => {
+    const { el, intervalSpy } = setupOverlay({ "item.multi:webhooks": 100, "item.multi:orders": 200 });
+    await flushMicrotasks();
+
+    expect(intervalSpy).not.toHaveBeenCalled();
+    expect(MockEventSource.instances).toHaveLength(1);
+    const stream = MockEventSource.instances[0];
+    expect(stream.url).toBe("http://127.0.0.1:4870/evidence/stream?source=webhooks%3A100&source=orders%3A200");
+
+    stream.emit("snapshot", {
+      source: "orders",
+      offset: 250,
+      entries: [{ line: 0, text: "order 1", groups: { id: "1" } }],
+    });
+    stream.emit("append", {
+      source: "orders",
+      offset: 310,
+      entries: [{ line: 1, text: "order 2", groups: { id: "2" } }],
+    });
+
+    const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
+    expect(panel.textContent).toContain("1");
+    expect(panel.textContent).toContain("2");
+
+    // Mark offsets in localStorage must remain immutable across snapshot/append/reset
+    const saved = JSON.parse(localStorage.getItem(`verso:${SSE_MANIFEST.id}`) ?? "{}");
+    expect(saved.offsets).toEqual({ "item.multi:webhooks": 100, "item.multi:orders": 200 });
+
+    // Reset replaces stale entries without duplicating
+    stream.emit("reset", {
+      source: "orders",
+      offset: 40,
+      entries: [{ line: 0, text: "order 99", groups: { id: "99" } }],
+    });
+    const orderItems = [...(el.shadowRoot?.querySelectorAll("[data-evidence] .source:nth-child(2) li") ?? [])].map(
+      (li) => li.textContent,
+    );
+    expect(orderItems).toEqual(["99"]);
+
+    // Reset to empty clears to waiting state and skips DOM rewrite when already empty
+    stream.emit("reset", { source: "orders", offset: 0, entries: [] });
+    const waitingLi = panel.querySelector(".source:nth-child(2) li");
+    expect(waitingLi?.textContent).toBe("Waiting for the app");
+    stream.emit("reset", { source: "orders", offset: 0, entries: [] });
+    expect(panel.querySelector(".source:nth-child(2) li")).toBe(waitingLi);
+  });
+
+  it("closes previous EventSource when switching items via go and opens none for no-evidence items", async () => {
+    const { el } = setupOverlay({
+      "item.multi:webhooks": 10,
+      "item.multi:orders": 20,
+      "item.single:orders": 50,
+    });
+    await flushMicrotasks();
+    expect(MockEventSource.instances).toHaveLength(1);
+    const firstStream = MockEventSource.instances[0];
+
+    // Switch to item 1 (single evidence source) via back + row click
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="back"]')?.click();
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="go:1"]')?.click();
+    await flushMicrotasks();
+
+    expect(firstStream.closed).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(2);
+    const secondStream = MockEventSource.instances[1];
+    expect(secondStream.closed).toBe(false);
+    expect(secondStream.url).toBe("http://127.0.0.1:4870/evidence/stream?source=orders%3A50");
+
+    // Switch to item 2 (no evidence sources)
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="back"]')?.click();
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="go:2"]')?.click();
+    await flushMicrotasks();
+
+    expect(secondStream.closed).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(2);
+  });
+
+  it("discards stale in-flight mark offset fetches when switching items mid-flight", async () => {
+    const pendingMark = deferred<Response>();
+    const { el } = setupOverlay(undefined, undefined, () => pendingMark.promise);
+    await flushMicrotasks();
+    expect(MockEventSource.instances).toHaveLength(0);
+
+    // Switch to item 2 (no evidence) before item 0's mark fetch resolves
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="go:2"]')?.click();
+    pendingMark.resolve(jsonResponse({ offset: 99, entries: [] }));
+    await flushMicrotasks();
+
+    expect(MockEventSource.instances).toHaveLength(0);
+  });
+
+  it("updates saved mark offsets, clears displayed entries, and reconnects on Clear (markEvidence)", async () => {
+    const { el } = setupOverlay({ "item.multi:webhooks": 10, "item.multi:orders": 20 }, { webhooks: 500, orders: 600 });
+    await flushMicrotasks();
+    const firstStream = MockEventSource.instances[0];
+    firstStream.emit("snapshot", {
+      source: "orders",
+      offset: 600,
+      entries: [{ line: 0, text: "order 7", groups: { id: "7" } }],
+    });
+    expect(el.shadowRoot?.querySelector("[data-evidence]")?.textContent).toContain("7");
+
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="mark"]')?.click();
+    await flushMicrotasks();
+
+    expect(firstStream.closed).toBe(true);
+    expect(MockEventSource.instances).toHaveLength(2);
+    expect(MockEventSource.instances[1].url).toBe(
+      "http://127.0.0.1:4870/evidence/stream?source=webhooks%3A500&source=orders%3A600",
+    );
+    const saved = JSON.parse(localStorage.getItem(`verso:${SSE_MANIFEST.id}`) ?? "{}");
+    expect(saved.offsets).toEqual({ "item.multi:webhooks": 500, "item.multi:orders": 600 });
+    expect(el.shadowRoot?.querySelector("[data-evidence]")?.textContent).toContain("Waiting for the app");
+  });
+
+  it("closes the active EventSource on disconnectedCallback", async () => {
+    const { el } = setupOverlay({ "item.multi:webhooks": 10, "item.multi:orders": 20 });
+    await flushMicrotasks();
+    expect(MockEventSource.instances).toHaveLength(1);
+    const stream = MockEventSource.instances[0];
+    expect(stream.closed).toBe(false);
+
+    el.remove();
+    expect(stream.closed).toBe(true);
   });
 });
