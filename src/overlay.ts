@@ -45,6 +45,8 @@ interface Saved {
   records: Records;
   vars: { [itemId: string]: Vars };
   offsets: { [key: string]: number };
+  drafts: { [itemId: string]: string };
+  setupDone: { [itemId: string]: boolean };
   current: number;
   folded?: boolean;
   detail?: boolean;
@@ -86,18 +88,38 @@ function storageKey(manifest: Manifest) {
 }
 
 function load(manifest: Manifest): Saved {
+  const defaults: Saved = { records: {}, vars: {}, offsets: {}, drafts: {}, setupDone: {}, current: 0 };
   try {
     const raw = localStorage.getItem(storageKey(manifest));
-    if (raw) return { records: {}, vars: {}, offsets: {}, current: 0, ...JSON.parse(raw) };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<Saved>;
+      return {
+        ...defaults,
+        ...parsed,
+        records: parsed.records ?? {},
+        vars: parsed.vars ?? {},
+        offsets: parsed.offsets ?? {},
+        drafts: parsed.drafts ?? {},
+        setupDone: parsed.setupDone ?? {},
+      };
+    }
   } catch {}
-  return { records: {}, vars: {}, offsets: {}, current: 0 };
+  return defaults;
+}
+
+export function nextOpenIndex(manifest: Manifest, records: Records, from: number): number {
+  const total = manifest.items.length;
+  for (let offset = 1; offset < total; offset += 1) {
+    const index = (from + offset) % total;
+    if (!currentVote(records, manifest.items[index] as Item)) return index;
+  }
+  return -1;
 }
 
 export class VersoOverlay extends HTMLElement {
   private manifest?: Manifest;
   private saved!: Saved;
   private evidence: { [key: string]: EvidenceEntry[] } = {};
-  private drafts: { [itemId: string]: string } = {};
   private busy = "";
   private output = "";
   private error = "";
@@ -132,7 +154,7 @@ export class VersoOverlay extends HTMLElement {
     this.root.addEventListener("click", (event) => this.onClick(event));
     this.root.addEventListener("input", (event) => {
       const target = event.target as HTMLElement;
-      if (target.matches("textarea[data-note]")) this.drafts[this.item.id] = (target as HTMLTextAreaElement).value;
+      if (target.matches("textarea[data-note]")) this.setDraft(this.item.id, (target as HTMLTextAreaElement).value);
     });
     document.addEventListener("keydown", this.onKey, true);
     this.poll = setInterval(() => this.refreshEvidence(), 2000);
@@ -149,6 +171,12 @@ export class VersoOverlay extends HTMLElement {
     try {
       localStorage.setItem(storageKey(this.manifest), JSON.stringify(this.saved));
     } catch {}
+  }
+
+  private setDraft(itemId: string, value: string) {
+    if (value) this.saved.drafts[itemId] = value;
+    else delete this.saved.drafts[itemId];
+    this.persist();
   }
 
   private get item(): Item {
@@ -289,8 +317,12 @@ export class VersoOverlay extends HTMLElement {
       const result = (await response.json()) as { code: number; stdout: string; stderr: string; json?: { vars?: Vars; start?: string } };
       if (result.code !== 0) {
         this.error = `${commandId} failed:\n${(result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n")}`;
-      } else if (kind === "setup" && result.json?.vars) {
-        this.saved.vars[this.item.id] = { ...result.json.vars, start: result.json.start ?? "" };
+      } else if (kind === "setup") {
+        this.saved.setupDone[this.item.id] = true;
+        this.saved.vars[this.item.id] = {
+          ...(result.json?.vars ?? {}),
+          ...(result.json?.start ? { start: result.json.start } : {}),
+        };
         await this.markEvidence();
       } else {
         this.output = result.stdout.trim().split("\n").slice(-3).join("\n");
@@ -306,15 +338,23 @@ export class VersoOverlay extends HTMLElement {
   private vote(vote: Vote) {
     const manifest = this.manifest as Manifest;
     const item = this.item;
-    const note = this.drafts[item.id] ?? currentVote(this.saved.records, item)?.note;
+    const textarea = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    const note = textarea ? textarea.value : (this.saved.drafts[item.id] ?? currentVote(this.saved.records, item)?.note);
     try {
       this.saved.records = castVote(this.saved.records, item, vote, note, new Date());
       this.popped = item.id;
-      delete this.drafts[item.id];
+      delete this.saved.drafts[item.id];
       this.error = "";
       this.persist();
-      if (this.saved.current < manifest.items.length - 1) this.go(this.saved.current + 1, true);
-      else this.render();
+      const next = nextOpenIndex(manifest, this.saved.records, this.saved.current);
+      if (next >= 0) {
+        this.go(next, true);
+      } else {
+        this.saved.detail = false;
+        this.persist();
+        this.render();
+        this.root.querySelector<HTMLElement>('.finished [data-do="save"]')?.focus({ preventScroll: true });
+      }
     } catch (error) {
       if (!(error instanceof NoteRequired)) throw error;
       this.error = "Say what is wrong, then press ⌘↵ or Fail.";
@@ -336,6 +376,11 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private navigate(href: string) {
+    const textarea = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    if (textarea) {
+      if (textarea.value) this.saved.drafts[this.item.id] = textarea.value;
+      else delete this.saved.drafts[this.item.id];
+    }
     this.saved.folded = true;
     this.persist();
     location.assign(href);
@@ -391,8 +436,15 @@ export class VersoOverlay extends HTMLElement {
         const rows = entries.length
           ? entries
               .map((entry) => {
-                const values = Object.values(entry.groups);
-                return `<li>${escapeHtml(values.length ? values.join("  ") : entry.text)}</li>`;
+                const pairs = Object.entries(entry.groups);
+                if (!pairs.length) return `<li>${escapeHtml(entry.text)}</li>`;
+                const cells = pairs
+                  .map(
+                    ([key, value]) =>
+                      `<span class="ev-pair"><span class="ev-key">${escapeHtml(key)}:</span> <span class="ev-val">${escapeHtml(value)}</span></span>`,
+                  )
+                  .join(" ");
+                return `<li class="ev-row">${cells}</li>`;
               })
               .join("")
           : `<li class="waiting"><span class="pulse"></span>Waiting for the app</li>`;
@@ -436,7 +488,7 @@ export class VersoOverlay extends HTMLElement {
     const done = summary.passed + summary.failed + summary.skipped;
     const prUrl = manifest.repo && item.pr ? `https://github.com/${manifest.repo}/pull/${item.pr}` : "";
     const start = vars.start || item.start;
-    const note = this.drafts[item.id] ?? record?.note ?? "";
+    const note = this.saved.drafts[item.id] ?? record?.note ?? "";
     const focusedRow = this.root.activeElement?.getAttribute("data-row");
     const detailFocused = Boolean(this.root.activeElement?.hasAttribute("data-detail"));
 
@@ -478,7 +530,7 @@ export class VersoOverlay extends HTMLElement {
         }</span></div>`
       : "";
 
-    const finished = done === summary.total
+    const finished = allDone
       ? `<div class="finished ${summary.failed ? "fail" : "pass"}">
           <span class="status ${summary.failed ? "fail" : "pass"}">${summary.failed ? ICONS.fail : ICONS.pass}</span>
           <span class="finished-text"><strong>${summary.failed ? `Release blocked: ${summary.failed} failed` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
@@ -486,15 +538,34 @@ export class VersoOverlay extends HTMLElement {
         </div>`
       : "";
 
+    const finishedCompact = allDone
+      ? `<div class="finished compact ${summary.failed ? "fail" : "pass"}">
+          <span class="status ${summary.failed ? "fail" : "pass"}">${summary.failed ? ICONS.fail : ICONS.pass}</span>
+          <span class="finished-text"><strong>${summary.failed ? `Release blocked: ${summary.failed} failed` : "Ready to release"}</strong></span>
+          <button class="btn primary" data-do="save">Save results ${kbd("E")}</button>
+        </div>`
+      : "";
+
+    const setupReady = Boolean(this.saved.setupDone[item.id] || vars.start);
+    const setupSub = (() => {
+      if (!setupReady) return item.setup?.label ?? "";
+      if (vars.start) return vars.start;
+      const summaryVars = Object.entries(vars)
+        .filter(([key, value]) => key !== "start" && value !== "")
+        .map(([key, value]) => `${key}: ${value}`)
+        .join(" · ");
+      return summaryVars || "Ready";
+    })();
+
     const setupBlock = item.setup
-      ? `<div class="start ${vars.start ? "ready" : ""}">
+      ? `<div class="start ${setupReady ? "ready" : ""}">
           <div class="start-text">
-            <span class="start-title">${vars.start ? "Start state ready" : "Needs a start state"}</span>
-            <span class="start-sub">${vars.start ? escapeHtml(vars.brand ?? vars.start) : escapeHtml(item.setup.label)}</span>
+            <span class="start-title">${setupReady ? "Start state ready" : "Needs a start state"}</span>
+            <span class="start-sub">${escapeHtml(setupSub)}</span>
           </div>
           ${vars.start ? `<a class="btn ghost" href="${escapeHtml(vars.start)}" data-nav>Open ${kbd("O")}</a>` : ""}
-          <button class="btn ${vars.start ? "ghost" : "primary"}" data-do="setup:${item.setup.id}" ${this.busy ? "disabled" : ""}>
-            ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : vars.start ? `Recreate ${kbd("R")}` : `Create ${kbd("R")}`}
+          <button class="btn ${setupReady ? "ghost" : "primary"}" data-do="setup:${item.setup.id}" ${this.busy ? "disabled" : ""}>
+            ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : setupReady ? `Recreate ${kbd("R")}` : `Create ${kbd("R")}`}
           </button>
         </div>`
       : start
@@ -522,6 +593,7 @@ export class VersoOverlay extends HTMLElement {
       ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
 
     const detailView = `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
+        ${finishedCompact}
         <div class="meta">
           <button class="back" data-do="back" aria-label="Back to all checks (Escape)">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}</button>
           ${item.tags.map((tag) => `<span class="tag ${escapeHtml(tag)}">${escapeHtml(tag)}</span>`).join("")}

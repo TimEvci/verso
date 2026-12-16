@@ -171,6 +171,7 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .verdict.fail, .finished.fail { --tone: var(--fail); }
 .verdict.skip { --tone: var(--skip); }
 .finished { --tone: var(--pass); align-items: center; margin: 2px 12px 6px; padding: 10px 10px 10px 12px; }
+.finished.compact { margin: 0; padding: 7px 8px 7px 10px; }
 .verdict .status, .finished .status { padding-top: 1px; }
 .verdict strong, .finished strong { color: var(--text); font-weight: 600; }
 .verdict-text { display: grid; gap: 2px; }
@@ -223,6 +224,10 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .count.has { background: var(--soft); color: var(--text); }
 .source ul { list-style: none; margin: 0; padding: 6px 10px 8px; display: grid; gap: 3px; font: 11.5px/1.5 var(--mono); color: var(--text-2); }
 .source li { overflow-wrap: anywhere; }
+.ev-row { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+.ev-pair { display: inline-flex; gap: 3px; }
+.ev-key { color: var(--text-3); }
+.ev-val { color: var(--text); }
 .waiting { display: flex; align-items: center; gap: 8px; color: var(--text-3); font-family: inherit; }
 .pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
