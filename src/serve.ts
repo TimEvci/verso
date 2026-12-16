@@ -11,7 +11,7 @@ import { findCommand, type Manifest, parseManifest } from "./manifest";
 import { validateEvidenceRegex } from "./regex";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const COMMAND_TIMEOUT_MS = 180_000;
+export const COMMAND_TIMEOUT_MS = 180_000;
 export const MAX_EVIDENCE_BYTES = 256 * 1024;
 export const MAX_EVIDENCE_LINE_LENGTH = 16 * 1024;
 export const MAX_EVIDENCE_TIME_MS = 200;
@@ -20,6 +20,7 @@ export const MAX_RESULTS_BYTES = 1024 * 1024;
 export class PayloadTooLargeError extends Error {}
 
 const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const LOCAL_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
 
 export function isAllowedHost(hostHeader: string | undefined): boolean {
   if (!hostHeader || /[\s@/?#\\]/.test(hostHeader)) return false;
@@ -39,6 +40,29 @@ export function isAllowedHost(hostHeader: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+function isLocalOrigin(origin: string | undefined): origin is string {
+  if (!origin) return false;
+  try {
+    const { hostname } = new URL(origin);
+    return LOCAL_HOSTS.includes(hostname) || hostname.endsWith(".local");
+  } catch {
+    return false;
+  }
+}
+
+function corsHeaders(origin: string) {
+  return {
+    "access-control-allow-origin": origin,
+    "access-control-allow-methods": "GET, POST",
+    "access-control-allow-headers": "content-type",
+    vary: "origin",
+  };
+}
+
+function formatDuration(ms: number): string {
+  return ms >= 1000 ? `${Math.round(ms / 1000)}s` : `${ms}ms`;
 }
 
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
@@ -136,23 +160,39 @@ export async function readEvidence(
   return { offset: start + lastNewline + 1, entries, reset };
 }
 
-function runCommand(command: string, cwd: string) {
-  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn(command, { cwd, shell: true, env: process.env });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGTERM"), COMMAND_TIMEOUT_MS);
-    child.stdout.on("data", (data) => {
-      stdout += data;
-    });
-    child.stderr.on("data", (data) => {
-      stderr += data;
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000) });
-    });
-  });
+function runCommand(command: string, cwd: string, timeoutMs = COMMAND_TIMEOUT_MS) {
+  return new Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; error?: string }>(
+    (resolve) => {
+      const child = spawn(command, { cwd, shell: true, env: process.env, detached: true });
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          if (child.pid) process.kill(-child.pid, "SIGTERM");
+          else child.kill("SIGTERM");
+        } catch {
+          child.kill("SIGTERM");
+        }
+      }, timeoutMs);
+      child.stdout.on("data", (data) => {
+        stdout += data;
+      });
+      child.stderr.on("data", (data) => {
+        stderr += data;
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        const base = { code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000), timedOut };
+        if (timedOut) {
+          resolve({ ...base, error: `Command timed out after ${formatDuration(timeoutMs)}` });
+        } else {
+          resolve(base);
+        }
+      });
+    },
+  );
 }
 
 function lastJsonLine(output: string): unknown {
@@ -190,6 +230,7 @@ export interface ServeOptions {
   manifestFile: string;
   port: number;
   resultsDir: string;
+  commandTimeoutMs?: number;
   bundleFile?: string;
 }
 
@@ -228,6 +269,7 @@ export function resolveResultsFile(resultsDir: string, manifestId: string): stri
 export function createVersoServer({
   manifestFile,
   resultsDir,
+  commandTimeoutMs = COMMAND_TIMEOUT_MS,
   bundleFile = path.join(ROOT, "dist", "verso.js"),
 }: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
@@ -338,7 +380,8 @@ export function createVersoServer({
     try {
       snapshot = await getManifestSnapshot();
     } catch (error) {
-      response.writeHead(500, { "content-type": "application/json" });
+      const errorCors = isLocalOrigin(request.headers.origin) ? corsHeaders(request.headers.origin) : {};
+      response.writeHead(500, { "content-type": "application/json", ...errorCors });
       response.end(JSON.stringify({ error: (error as Error).message }));
       return;
     }
@@ -394,8 +437,8 @@ export function createVersoServer({
     if (request.method === "POST" && run) {
       const command = findCommand(manifest, run[1], run[2]);
       if (!command) return send(404, { error: "No such command in the manifest" });
-      const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."));
-      return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
+      const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."), commandTimeoutMs);
+      return send(result.code === 0 && !result.timedOut ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
     }
     if (request.method === "POST" && url.pathname === "/results") {
       const file = resolveResultsFile(resultsDir, manifest.id);

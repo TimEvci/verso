@@ -144,6 +144,63 @@ describe("the Verso companion server", () => {
     expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
   });
 
+  it("sends CORS headers for local origins when loading the manifest fails", async () => {
+    const brokenDir = mkdtempSync(path.join(tmpdir(), "verso-broken-"));
+    const brokenFile = path.join(brokenDir, "checklist.yaml");
+    writeFileSync(brokenFile, "version: 2\n");
+    const brokenServer = createVersoServer({ manifestFile: brokenFile, resultsDir: path.join(brokenDir, "results") });
+    await new Promise<void>((resolve) => brokenServer.listen(0, "127.0.0.1", resolve));
+    const brokenBase = `http://127.0.0.1:${(brokenServer.address() as AddressInfo).port}`;
+    try {
+      const localRes = await fetch(`${brokenBase}/manifest.json`, { headers: { origin: "http://localhost:3000" } });
+      expect(localRes.status).toBe(500);
+      expect(localRes.headers.get("access-control-allow-origin")).toBe("http://localhost:3000");
+      expect(await localRes.json()).toEqual({ error: expect.stringContaining("version") });
+
+      const remoteRes = await fetch(`${brokenBase}/manifest.json`, { headers: { origin: "https://evil.test" } });
+      expect(remoteRes.status).toBe(500);
+      expect(remoteRes.headers.get("access-control-allow-origin")).toBeNull();
+    } finally {
+      brokenServer.close();
+    }
+  });
+
+  it("returns timedOut: true and a timeout message when a command exceeds the timeout", async () => {
+    const slowDir = mkdtempSync(path.join(tmpdir(), "verso-slow-"));
+    const slowFile = path.join(slowDir, "checklist.yaml");
+    writeFileSync(
+      slowFile,
+      stringify({
+        ...raw,
+        items: [
+          {
+            ...raw.items[0],
+            actions: [{ id: "slow", label: "Slow", run: "sleep 5" }],
+          },
+        ],
+      }),
+    );
+    const slowServer = createVersoServer({
+      manifestFile: slowFile,
+      resultsDir: path.join(slowDir, "results"),
+      commandTimeoutMs: 120,
+    });
+    await new Promise<void>((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+    const slowBase = `http://127.0.0.1:${(slowServer.address() as AddressInfo).port}`;
+    try {
+      const response = await fetch(`${slowBase}/run/invoices.recipients.send/slow`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(response.status).toBe(500);
+      const body = await response.json();
+      expect(body.timedOut).toBe(true);
+      expect(body.error).toMatch(/timed out/i);
+    } finally {
+      slowServer.close();
+    }
+  });
+
   it("serves /verso.js with ETag revalidation and gzip compression", async () => {
     const plain = await rawGet("/verso.js", { "accept-encoding": "identity" });
     expect(plain.status).toBe(200);
