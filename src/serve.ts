@@ -7,10 +7,38 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { findCommand, type Manifest, parseManifest } from "./manifest";
+import { validateEvidenceRegex } from "./regex";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMMAND_TIMEOUT_MS = 180_000;
-const MAX_EVIDENCE_BYTES = 256 * 1024;
+export const MAX_EVIDENCE_BYTES = 256 * 1024;
+export const MAX_EVIDENCE_LINE_LENGTH = 16 * 1024;
+export const MAX_EVIDENCE_TIME_MS = 200;
+export const MAX_RESULTS_BYTES = 1024 * 1024;
+
+export class PayloadTooLargeError extends Error {}
+
+const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+export function isAllowedHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader || /[\s@/?#\\]/.test(hostHeader)) return false;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return false;
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return ALLOWED_HOSTS.has(hostname);
+  } catch {
+    return false;
+  }
+}
 
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
 
@@ -37,19 +65,23 @@ export async function readEvidence(
   for await (const chunk of createReadStream(file, { start, end: size - 1 })) {
     chunks.push(chunk as Buffer);
   }
+  const check = validateEvidenceRegex(match);
+  if (!check.ok) throw new Error(check.reason);
   const pattern = new RegExp(match);
   const entries: EvidenceEntry[] = [];
-  Buffer.concat(chunks)
-    .toString("utf8")
-    .split("\n")
-    .forEach((text, line) => {
-      const found = pattern.exec(text);
-      if (!found) return;
-      const groups = Object.fromEntries(
-        Object.entries(found.groups ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
-      );
-      entries.push({ line, text: found[0], groups });
-    });
+  const lines = Buffer.concat(chunks).toString("utf8").split("\n");
+  const startedAt = performance.now();
+  for (let line = 0; line < lines.length; line++) {
+    if (performance.now() - startedAt > MAX_EVIDENCE_TIME_MS) break;
+    const rawLine = lines[line]!;
+    const text = rawLine.length > MAX_EVIDENCE_LINE_LENGTH ? rawLine.slice(0, MAX_EVIDENCE_LINE_LENGTH) : rawLine;
+    const found = pattern.exec(text);
+    if (!found) continue;
+    const groups = Object.fromEntries(
+      Object.entries(found.groups ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    );
+    entries.push({ line, text: found[0], groups });
+  }
   return { offset: size, entries };
 }
 
@@ -82,10 +114,25 @@ function lastJsonLine(output: string): unknown {
   return undefined;
 }
 
-async function body(request: IncomingMessage): Promise<string> {
+async function body(request: IncomingMessage, maxBytes = MAX_RESULTS_BYTES): Promise<string> {
+  const contentLength = request.headers["content-length"];
+  if (contentLength !== undefined) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new PayloadTooLargeError(`Request body exceeds ${maxBytes} bytes`);
+    }
+  }
   const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.byteLength;
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError(`Request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
 export interface ServeOptions {
@@ -94,9 +141,32 @@ export interface ServeOptions {
   resultsDir: string;
 }
 
+export function resolveResultsFile(resultsDir: string, manifestId: string): string | null {
+  if (!manifestId || manifestId.includes("\0")) return null;
+  const resolvedResultsDir = path.resolve(resultsDir);
+  const file = path.resolve(resolvedResultsDir, `${manifestId}.md`);
+  const relative = path.relative(resolvedResultsDir, file);
+  if (
+    relative === "" ||
+    relative.startsWith("..") ||
+    path.isAbsolute(relative) ||
+    relative.includes("/") ||
+    relative.includes("\\") ||
+    relative.includes(path.sep)
+  ) {
+    return null;
+  }
+  return file;
+}
+
 export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
   return createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    if (!isAllowedHost(request.headers.host)) {
+      response.writeHead(403, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Forbidden host" }));
+      return;
+    }
     const send = (status: number, payload: unknown, type = "application/json") => {
       response.writeHead(status, { "content-type": type, ...cors });
       response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
@@ -155,9 +225,21 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
     }
     if (request.method === "POST" && url.pathname === "/results") {
-      const markdown = await body(request);
-      await mkdir(resultsDir, { recursive: true });
-      const file = path.join(resultsDir, `${manifest.id}.md`);
+      const file = resolveResultsFile(resultsDir, manifest.id);
+      if (!file) return send(400, { error: "Invalid results file path" });
+      let markdown: string;
+      try {
+        markdown = await body(request, MAX_RESULTS_BYTES);
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          request.resume();
+          response.writeHead(413, { "content-type": "application/json", ...cors });
+          response.end(JSON.stringify({ error: "Payload too large" }));
+          return;
+        }
+        throw error;
+      }
+      await mkdir(path.resolve(resultsDir), { recursive: true });
       await writeFile(file, markdown);
       return send(200, { file });
     }
