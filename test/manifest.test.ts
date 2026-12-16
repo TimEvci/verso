@@ -24,11 +24,24 @@ describe("parseManifest", () => {
     ["an item with no steps", (m: any) => (m.items[1].steps = []), /steps/],
     ["a bad regular expression", (m: any) => (m.evidence.emails.match = "("), /regular expression/],
     ["another version", (m: any) => (m.version = 2), /version/],
+    ["a parent traversal manifest id", (m: any) => (m.id = "../escaped-canary"), /single-segment identifier/],
+    ["a manifest id with a forward slash", (m: any) => (m.id = "a/b"), /single-segment identifier/],
+    ["a manifest id with a backslash", (m: any) => (m.id = "a\\b"), /single-segment identifier/],
+    ["a manifest id with a leading dot", (m: any) => (m.id = ".hidden"), /single-segment identifier/],
+    ["a manifest id containing ..", (m: any) => (m.id = "app..v1"), /single-segment identifier/],
+    ["a manifest id with whitespace", (m: any) => (m.id = "app v1"), /single-segment identifier/],
+    ["a manifest id with a null byte", (m: any) => (m.id = "app\0v1"), /single-segment identifier/],
   ])("refuses %s", (_name, change, message) => {
     const broken = structuredClone(raw);
     change(broken);
     expect(() => parseManifest(broken, hash)).toThrow(ManifestError);
     expect(() => parseManifest(broken, hash)).toThrow(message);
+  });
+
+  it.each(["app-v1", "example-v1", "release_2.0"])("accepts valid manifest id %s", (id) => {
+    const valid = structuredClone(raw);
+    valid.id = id;
+    expect(parseManifest(valid, hash).id).toBe(id);
   });
 
   it("finds only commands the manifest declares", () => {
