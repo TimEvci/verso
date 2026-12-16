@@ -64,16 +64,6 @@ interface EvidenceEntry {
   groups: { [key: string]: string };
 }
 
-type FocusTarget =
-  | { kind: "note"; start: number | null; end: number | null; direction: "forward" | "backward" | "none" | null }
-  | { kind: "row"; index: string }
-  | { kind: "detail" }
-  | { kind: "help" }
-  | { kind: "do"; value: string; occurrence: number }
-  | { kind: "fallback" };
-
-type ViewMode = "help" | "detail" | "list";
-
 const escapeAttr = (value: string) => value.replace(/["\\]/g, "\\$&");
 
 function entriesEqual(a: EvidenceEntry[], b: EvidenceEntry[]): boolean {
@@ -199,9 +189,13 @@ export class VersoOverlay extends HTMLElement {
   private error = "";
   private help = false;
   private popped = "";
+  private renderedView = "";
+  private renderedVarsKey = "";
+  private opener: HTMLElement | null = null;
+  private openingImperatively = false;
+  private preHelpFocus: { element: HTMLElement; selector: string | null } | null = null;
   private poll?: ReturnType<typeof setInterval>;
   private focusFrame = 0;
-  private lastView?: { itemId: string; mode: ViewMode };
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
 
@@ -266,6 +260,10 @@ export class VersoOverlay extends HTMLElement {
     return Boolean(this.drawer?.open);
   }
 
+  private get launcher() {
+    return this.root.querySelector<HTMLElement>("[data-launcher]");
+  }
+
   private schedulePanelFocus() {
     if (this.focusFrame) cancelAnimationFrame(this.focusFrame);
     this.focusFrame = requestAnimationFrame(() => {
@@ -277,10 +275,90 @@ export class VersoOverlay extends HTMLElement {
   private setOpen(open: boolean) {
     const drawer = this.drawer;
     if (!drawer) return;
-    drawer.open = open;
+    if (open) {
+      const active = document.activeElement;
+      this.opener =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        active !== this
+          ? active
+          : null;
+      this.openingImperatively = true;
+      try {
+        drawer.open = true;
+      } finally {
+        this.openingImperatively = false;
+      }
+      this.schedulePanelFocus();
+    } else {
+      this.launcher?.removeAttribute("data-open");
+      drawer.open = false;
+      queueMicrotask(() => this.restoreCloseFocus());
+    }
     this.saved.folded = !open;
     this.persist();
-    if (open) this.schedulePanelFocus();
+  }
+
+  private restoreCloseFocus() {
+    if (!this.isConnected || this.isOpen) return;
+    const target = this.opener;
+    this.opener = null;
+    if (target) {
+      if (target.isConnected) target.focus({ preventScroll: true });
+      if (document.activeElement === target) return;
+      this.launcher?.focus({ preventScroll: true });
+      return;
+    }
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) {
+      this.launcher?.focus({ preventScroll: true });
+    }
+  }
+
+  private focusSelector(element: HTMLElement): string | null {
+    const row = element.getAttribute("data-row");
+    if (row !== null) return `[data-row="${escapeAttr(row)}"]`;
+    const action = element.getAttribute("data-do");
+    if (action !== null) return `[data-do="${escapeAttr(action)}"]`;
+    if (element.hasAttribute("data-note")) return "textarea[data-note]";
+    if (element.hasAttribute("data-detail")) return "[data-detail]";
+    if (element.hasAttribute("data-setup-open")) return "[data-setup-open]";
+    return null;
+  }
+
+  private setHelp(open: boolean, moveFocus: boolean) {
+    if (open === this.help) return;
+    if (open) {
+      const active = this.root.activeElement;
+      this.preHelpFocus =
+        active instanceof HTMLElement && !active.matches('[data-do="help"]')
+          ? { element: active, selector: this.focusSelector(active) }
+          : null;
+      this.help = true;
+      this.render();
+      if (moveFocus) {
+        this.root.querySelector<HTMLElement>("[data-help]")?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    const prior = this.preHelpFocus;
+    this.preHelpFocus = null;
+    this.help = false;
+    this.render();
+    if (!moveFocus) return;
+    if (prior?.element.isConnected) {
+      prior.element.focus({ preventScroll: true });
+      if (this.root.activeElement === prior.element) return;
+    }
+    if (prior?.selector) {
+      const match = this.root.querySelector<HTMLElement>(prior.selector);
+      if (match) {
+        match.focus({ preventScroll: true });
+        if (this.root.activeElement === match) return;
+      }
+    }
+    this.focusCurrentRow();
   }
 
   private focusCurrentRow() {
@@ -292,64 +370,10 @@ export class VersoOverlay extends HTMLElement {
     this.root.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
   }
 
-  private captureFocus(panel: HTMLElement): FocusTarget | undefined {
-    const active = this.root.activeElement;
-    if (!active || !panel.contains(active)) return undefined;
-    if (active instanceof HTMLTextAreaElement && active.matches("[data-note]")) {
-      return {
-        kind: "note",
-        start: active.selectionStart,
-        end: active.selectionEnd,
-        direction: active.selectionDirection,
-      };
-    }
-    const row = active.getAttribute("data-row");
-    if (row !== null) return { kind: "row", index: row };
-    if (active.hasAttribute("data-detail")) return { kind: "detail" };
-    if (active.hasAttribute("data-help")) return { kind: "help" };
-    const action = active.getAttribute("data-do");
-    if (action !== null) {
-      const matches = Array.from(panel.querySelectorAll(`[data-do="${escapeAttr(action)}"]`));
-      return { kind: "do", value: action, occurrence: Math.max(0, matches.indexOf(active)) };
-    }
-    return { kind: "fallback" };
-  }
-
-  private restoreFocus(panel: HTMLElement, target: FocusTarget | undefined) {
-    if (!target) return;
-    if (target.kind === "note") {
-      const note = panel.querySelector<HTMLTextAreaElement>("textarea[data-note]");
-      if (note && !note.disabled) {
-        note.focus({ preventScroll: true });
-        if (target.start !== null && target.end !== null) {
-          try {
-            note.setSelectionRange(target.start, target.end, target.direction ?? undefined);
-          } catch {}
-        }
-        return;
-      }
-      this.focusCurrentRow();
-      return;
-    }
-    let match: HTMLElement | null = null;
-    if (target.kind === "row") match = panel.querySelector<HTMLElement>(`[data-row="${escapeAttr(target.index)}"]`);
-    else if (target.kind === "detail") match = panel.querySelector<HTMLElement>("[data-detail]");
-    else if (target.kind === "help") match = panel.querySelector<HTMLElement>("[data-help]");
-    else if (target.kind === "do") {
-      const matches = panel.querySelectorAll<HTMLElement>(`[data-do="${escapeAttr(target.value)}"]`);
-      match = matches[target.occurrence] ?? matches[0] ?? null;
-    }
-    const disabled = Boolean(match && "disabled" in match && (match as HTMLButtonElement).disabled);
-    if (match && !disabled) {
-      match.focus({ preventScroll: true });
-      if (this.root.activeElement === match) return;
-    }
-    this.focusCurrentRow();
-  }
-
   private showDetail(detail: boolean) {
     this.saved.detail = detail;
     this.help = false;
+    this.preHelpFocus = null;
     this.persist();
     this.render();
     this.focusCurrentRow();
@@ -385,11 +409,7 @@ export class VersoOverlay extends HTMLElement {
       case "toggle":
         return this.setOpen(!this.isOpen);
       case "close":
-        if (this.help) {
-          this.help = false;
-          this.render();
-          return this.focusCurrentRow();
-        }
+        if (this.help) return this.setHelp(false, true);
         if (this.saved.detail) return this.showDetail(false);
         return this.setOpen(false);
       case "next":
@@ -422,9 +442,7 @@ export class VersoOverlay extends HTMLElement {
       case "save":
         return void this.results("save");
       case "help":
-        this.help = !this.help;
-        this.render();
-        return this.focusCurrentRow();
+        return this.setHelp(!this.help, true);
     }
   }
 
@@ -548,6 +566,7 @@ export class VersoOverlay extends HTMLElement {
     if (detail !== undefined) {
       this.saved.detail = detail;
       this.help = false;
+      this.preHelpFocus = null;
     }
     this.output = "";
     this.error = "";
@@ -597,12 +616,11 @@ export class VersoOverlay extends HTMLElement {
     if (action === "mark") void this.markEvidence().then(() => this.renderEvidence());
     if (action === "copy") void this.results("copy");
     if (action === "save") void this.results("save");
-    if (action === "help") this.perform({ type: "help" });
+    if (action === "help") this.setHelp(!this.help, true);
     if (action === "toggle-single-keys") {
       this.prefs = { ...this.prefs, singleKeyShortcuts: !this.prefs.singleKeyShortcuts };
       savePrefs(this.prefs);
       this.render();
-      this.root.querySelector<HTMLElement>('[data-do="toggle-single-keys"]')?.focus({ preventScroll: true });
     }
   }
 
@@ -642,9 +660,21 @@ export class VersoOverlay extends HTMLElement {
     this.root.innerHTML = `
       <ui-drawer ${placement} ${this.saved.folded ? "" : "default-open"} dismissible="false">
         <ui-drawer-trigger><button class="launcher" data-launcher aria-keyshortcuts="Alt+V"></button></ui-drawer-trigger>
-        <ui-drawer-content class="${wide ? "side" : "sheet"}" ${this.saved.folded ? "hidden" : ""} initial-focus="none" final-focus="none">
+        <ui-drawer-content class="${wide ? "side" : "sheet"}" ${this.saved.folded ? "hidden" : ""} initial-focus="none">
           ${wide ? "" : '<ui-drawer-handle><button aria-label="Resize the checklist"></button></ui-drawer-handle>'}
-          <div class="panel" data-panel></div>
+          <div class="panel" data-panel>
+            <header class="top">
+              <span class="brand">${ICONS.mark}</span>
+              <div class="heading">
+                <ui-drawer-title class="title" data-title></ui-drawer-title>
+                <ui-drawer-description class="sub" data-sub></ui-drawer-description>
+              </div>
+              <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="false">${kbd("?")}</button>
+              <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
+            </header>
+            <div class="segments" data-segments aria-hidden="true"></div>
+            <div class="body" data-body></div>
+          </div>
         </ui-drawer-content>
       </ui-drawer>`;
     const drawer = this.drawer as HTMLElement;
@@ -652,8 +682,403 @@ export class VersoOverlay extends HTMLElement {
       const open = (event as CustomEvent<{ value: boolean }>).detail.value;
       this.saved.folded = !open;
       this.persist();
-      if (open) this.schedulePanelFocus();
+      if (open) {
+        if (!this.openingImperatively) {
+          this.opener = null;
+          this.schedulePanelFocus();
+        }
+      } else {
+        this.launcher?.removeAttribute("data-open");
+        queueMicrotask(() => this.restoreCloseFocus());
+      }
     });
+  }
+
+  private singleKbd(keys: string): string {
+    return this.prefs.singleKeyShortcuts ? ` ${kbd(keys, { hidden: true })}` : "";
+  }
+
+  private renderChrome(manifest: Manifest, summary: Summary, done: number) {
+    const launcher = this.launcher as HTMLElement;
+    const singleKeys = this.prefs.singleKeyShortcuts;
+    const allDone = done === summary.total;
+    const blocked = summary.status === "fail";
+    const blockedSkipText = summary.blockedSkips
+      ? `${summary.blockedSkips} blocking ${summary.blockedSkips === 1 ? "skip" : "skips"}`
+      : "";
+    launcher.className = `launcher ${summary.status}${allDone ? " done" : ""}`;
+    launcher.title = "Verso checklist (⌥V)";
+    launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
+      allDone ? (blocked ? ICONS.fail : ICONS.pass) : ICONS.mark
+    }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span><span class="sr"> checked</span></span><span class="launcher-label">Verso<span class="sr"> checklist</span> ${kbd("⌥", { hidden: true })}${kbd("V", { hidden: true })}</span>`;
+
+    const title = this.root.querySelector<HTMLElement>("[data-title]");
+    if (title && title.textContent !== manifest.title) title.textContent = manifest.title;
+
+    const sub = this.root.querySelector<HTMLElement>("[data-sub]");
+    if (sub) {
+      sub.innerHTML = `<span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}${blockedSkipText ? ` · ${blockedSkipText}` : ""}`;
+    }
+
+    const helpButton = this.root.querySelector<HTMLElement>('button[data-do="help"]');
+    if (helpButton) {
+      helpButton.setAttribute("aria-pressed", String(this.help));
+      const nextHelpHtml = singleKeys
+        ? kbd("?", { hidden: true })
+        : '<span class="icon-glyph" aria-hidden="true">?</span>';
+      if (helpButton.innerHTML !== nextHelpHtml) helpButton.innerHTML = nextHelpHtml;
+    }
+
+    const segments = this.root.querySelector<HTMLElement>("[data-segments]");
+    if (segments) {
+      if (segments.children.length !== manifest.items.length) {
+        segments.innerHTML = manifest.items.map(() => '<span class="seg"></span>').join("");
+      }
+      manifest.items.forEach((entry, index) => {
+        const seg = segments.children[index];
+        if (seg) {
+          const vote = currentVote(this.saved.records, entry)?.vote ?? "open";
+          const blockedSkip = vote === "skip" && skipBlocks(entry);
+          seg.className = `seg ${vote}${blockedSkip ? " blocked" : ""}`;
+        }
+      });
+    }
+  }
+
+  private renderHelpHtml(): string {
+    return `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts">
+      <div class="help-setting">
+        <div class="help-setting-text">
+          <span id="verso-single-keys-label" class="help-setting-title">Single-key shortcuts</span>
+          <span id="verso-single-keys-desc" class="help-setting-desc">Use single letters and numbers while focus is in the panel</span>
+        </div>
+        <button type="button" role="switch" class="switch" data-do="toggle-single-keys" aria-checked="${this.prefs.singleKeyShortcuts}" aria-labelledby="verso-single-keys-label" aria-describedby="verso-single-keys-desc"><span class="switch-thumb" aria-hidden="true"></span></button>
+      </div>
+      <h3>Keyboard</h3>
+      <ul data-help-list></ul>
+      <p class="hint" data-help-hint></p>
+    </section>`;
+  }
+
+  private updateHelpView() {
+    const singleKeys = this.prefs.singleKeyShortcuts;
+    const toggle = this.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]');
+    if (toggle) toggle.setAttribute("aria-checked", String(singleKeys));
+
+    const list = this.root.querySelector<HTMLElement>("[data-help-list]");
+    if (list) {
+      const visibleShortcuts = singleKeys ? SHORTCUTS : SHORTCUTS.filter(([, , singleKey]) => !singleKey);
+      const nextHtml = visibleShortcuts
+        .map(
+          ([keys, label]) =>
+            `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map((key) => kbd(key)).join("")}</span></li>`,
+        )
+        .join("");
+      if (list.innerHTML !== nextHtml) list.innerHTML = nextHtml;
+    }
+
+    const hint = this.root.querySelector<HTMLElement>("[data-help-hint]");
+    if (hint) {
+      const nextHint = singleKeys
+        ? `Shortcuts work while focus is in the panel. <span class="keys">${kbd("⌥")}${kbd("V")}</span> works everywhere.`
+        : `Single-key shortcuts are off. Arrow keys, ${kbd("↵")}, ${kbd("Esc")}, <span class="keys">${kbd("⌘")}${kbd("↵")}</span>, and <span class="keys">${kbd("⌥")}${kbd("V")}</span> still work.`;
+      if (hint.innerHTML !== nextHint) hint.innerHTML = nextHint;
+    }
+  }
+
+  private renderListHtml(manifest: Manifest): string {
+    const singleKeys = this.prefs.singleKeyShortcuts;
+    const rows = manifest.items
+      .map(
+        (entry, index) => `<li>
+          <button class="row open" data-do="go:${index}" data-row="${index}" tabindex="-1" aria-current="false">
+            <span class="status open" data-row-status></span>
+            <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span><span class="row-note" data-row-note hidden></span></span>
+            <span class="row-when" data-row-when hidden></span>
+            ${entry.pr ? `<span class="row-meta" data-row-meta>#${entry.pr}</span>` : '<span class="row-meta" data-row-meta hidden></span>'}
+            ${singleKeys && index < 9 ? kbd(String(index + 1), { hidden: true }) : ""}
+            <span class="sr" data-row-vote>Open</span>
+          </button>
+        </li>`,
+      )
+      .join("");
+    return `<div class="finished pass" data-finished hidden>
+        <span class="status pass" data-finished-status></span>
+        <span class="finished-text"><strong data-finished-title></strong><span data-finished-sub></span></span>
+        <button class="btn primary" data-do="save">Save results${this.singleKbd("E")}</button>
+      </div>
+      <ul class="list" aria-label="Checks">${rows}</ul>
+      <footer class="foot list-foot">
+        <span class="foot-hint">${singleKeys ? `${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check` : `${kbd("↵")} to open a check`}</span>
+        <span class="foot-actions"><button class="link" data-do="copy">Copy${this.singleKbd("C")}</button><button class="link" data-do="save">Save${this.singleKbd("E")}</button></span>
+      </footer>
+      <p class="toast list-toast" data-toast role="status" hidden></p>`;
+  }
+
+  private updateListView(manifest: Manifest, summary: Summary, done: number) {
+    const finished = this.root.querySelector<HTMLElement>("[data-finished]");
+    if (finished) {
+      const allDone = done === summary.total;
+      const blocked = summary.status === "fail";
+      finished.hidden = !allDone;
+      if (allDone) {
+        const tone = blocked ? "fail" : "pass";
+        const blockedSkipText = summary.blockedSkips
+          ? `${summary.blockedSkips} blocking ${summary.blockedSkips === 1 ? "skip" : "skips"}`
+          : "";
+        const blockReasons = [
+          ...(summary.failed ? [`${summary.failed} failed`] : []),
+          ...(blockedSkipText ? [blockedSkipText] : []),
+        ];
+        finished.className = `finished ${tone}`;
+        const status = finished.querySelector<HTMLElement>("[data-finished-status]");
+        if (status) {
+          status.className = `status ${tone}`;
+          status.innerHTML = blocked ? ICONS.fail : ICONS.pass;
+        }
+        const heading = finished.querySelector<HTMLElement>("[data-finished-title]");
+        if (heading) heading.textContent = blocked ? `Release blocked: ${blockReasons.join(", ")}` : "Ready to release";
+        const detail = finished.querySelector<HTMLElement>("[data-finished-sub]");
+        if (detail) {
+          detail.textContent = `${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}`;
+        }
+      }
+    }
+
+    const now = new Date();
+    manifest.items.forEach((entry, index) => {
+      const button = this.root.querySelector<HTMLButtonElement>(`[data-row="${index}"]`);
+      if (!button) return;
+      const entryRecord = currentVote(this.saved.records, entry);
+      const vote = entryRecord?.vote ?? "open";
+      const blockedSkip = vote === "skip" && skipBlocks(entry);
+      const selected = index === this.saved.current;
+      button.className = `row ${vote}${blockedSkip ? " blocked" : ""}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}`;
+      button.tabIndex = selected ? 0 : -1;
+      button.setAttribute("aria-current", selected ? "true" : "false");
+
+      const status = button.querySelector<HTMLElement>("[data-row-status]");
+      if (status) {
+        const nextClass = `status ${vote}${blockedSkip ? " blocked" : ""}`;
+        if (status.className !== nextClass || !status.innerHTML) {
+          status.className = nextClass;
+          status.innerHTML = ICONS[vote];
+        }
+      }
+
+      const rowNote = button.querySelector<HTMLElement>("[data-row-note]");
+      if (rowNote) {
+        const text =
+          vote === "fail" && entryRecord?.note
+            ? entryRecord.note
+            : blockedSkip
+              ? entryRecord?.note
+                ? `Skip blocks the release · ${entryRecord.note}`
+                : "Skip blocks the release"
+              : "";
+        rowNote.textContent = text;
+        rowNote.hidden = !text;
+      }
+
+      const when = button.querySelector<HTMLElement>("[data-row-when]");
+      const meta = button.querySelector<HTMLElement>("[data-row-meta]");
+      if (when && meta) {
+        if (entryRecord) {
+          when.textContent = ago(entryRecord.at, now);
+          when.hidden = false;
+          meta.textContent = "";
+          meta.hidden = true;
+        } else {
+          when.textContent = "";
+          when.hidden = true;
+          meta.textContent = entry.pr ? `#${entry.pr}` : "";
+          meta.hidden = !entry.pr;
+        }
+      }
+
+      const voteEl = button.querySelector<HTMLElement>("[data-row-vote]");
+      if (voteEl) voteEl.textContent = blockedSkip ? "Skipped — blocks release" : VOTE_LABEL[vote];
+    });
+    this.popped = "";
+
+    const toast = this.root.querySelector<HTMLElement>("[data-toast]");
+    if (toast) {
+      toast.textContent = this.output;
+      toast.hidden = !this.output;
+    }
+  }
+
+  private renderDetailHtml(manifest: Manifest, item: Item, vars: Vars): string {
+    const singleKeys = this.prefs.singleKeyShortcuts;
+    const prUrl =
+      manifest.repo && REPO_RE.test(manifest.repo) && Number.isInteger(item.pr)
+        ? `https://github.com/${manifest.repo}/pull/${item.pr}`
+        : "";
+    const start = vars.start || item.start;
+    const safeStart = start ? safeNavUrl(start) : null;
+    const setupBlock = item.setup
+      ? `<div class="start" data-setup>
+          <div class="start-text">
+            <span class="start-title" data-setup-title></span>
+            <span class="start-sub" data-setup-sub></span>
+          </div>
+          <button class="btn primary" data-do="setup:${escapeHtml(item.setup.id)}" data-setup-btn></button>
+        </div>`
+      : safeStart
+        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(safeStart)}</span></div><a class="btn ghost" href="${escapeHtml(safeStart)}" data-nav>Open${this.singleKbd("O")}</a></div>`
+        : "";
+
+    const actions = item.actions
+      .map(
+        (action, index) =>
+          `<button class="btn ghost" data-do="action:${escapeHtml(action.id)}" data-action-index="${index}"></button>`,
+      )
+      .join("");
+
+    return `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
+        <div class="meta">
+          <button class="back" data-do="back" aria-keyshortcuts="Escape">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}<span class="sr"> Back to all checks</span></button>
+          ${item.tags.map((tag) => `<span class="tag ${escapeHtml(tag)}">${escapeHtml(tag)}</span>`).join("")}
+          ${prUrl ? `<a class="pr" href="${escapeHtml(prUrl)}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
+        </div>
+        <h2 class="item-title">${escapeHtml(item.title)}</h2>
+        <div data-verdict hidden></div>
+        <code class="id">${escapeHtml(item.id)}</code>
+        ${setupBlock}
+        <h3 class="label">Steps</h3>
+        <ol class="steps" data-steps></ol>
+        <h3 class="label">Expected</h3>
+        <div class="expect" data-expect></div>
+        ${
+          item.evidence.length
+            ? `<div class="label-row"><h3 class="label">What happened</h3><button class="link" data-do="mark">Clear</button></div><div class="evidence" data-evidence>${this.evidenceHtml()}</div>`
+            : ""
+        }
+        ${actions ? `<div class="actions">${actions}</div>` : ""}
+        <p class="toast" data-toast role="status" hidden></p>
+      </section>
+      <footer class="dock">
+        <p class="error" data-error role="alert" hidden></p>
+        <label class="note"><span class="sr">Note</span><textarea data-note rows="1"></textarea></label>
+        <div class="votes" role="group" aria-label="Verdict">
+          <button class="vote pass" data-do="vote:pass" aria-pressed="false">${ICONS.pass}Pass${this.singleKbd("P")}</button>
+          <button class="vote fail" data-do="vote:fail" aria-pressed="false">${ICONS.fail}Fail${this.singleKbd("F")}</button>
+          <button class="vote skip" data-do="vote:skip" aria-pressed="false" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip${this.singleKbd("S")}</button>
+        </div>
+        <div class="foot">
+          ${
+            skipBlocks(item)
+              ? `<span class="foot-warn">A skip here blocks the release</span>`
+              : `<span class="foot-hint">${singleKeys ? `${kbd("J")}${kbd("K")} next check · ` : ""}${kbd("Esc")} list</span>`
+          }
+          <span class="foot-actions"><button class="link" data-do="copy">Copy${this.singleKbd("C")}</button><button class="link" data-do="save">Save${this.singleKbd("E")}</button></span>
+        </div>
+      </footer>`;
+  }
+
+  private updateDetailView(item: Item, vars: Vars) {
+    const record = currentVote(this.saved.records, item);
+    const note = this.drafts[item.id] ?? record?.note ?? "";
+    const now = new Date();
+
+    const verdict = this.root.querySelector<HTMLElement>("[data-verdict]");
+    if (verdict) {
+      if (record) {
+        const itemBlockedSkip = record.vote === "skip" && skipBlocks(item);
+        verdict.hidden = false;
+        verdict.innerHTML = `<div class="verdict ${record.vote}${itemBlockedSkip ? " blocked" : ""}"><span class="status ${record.vote}${itemBlockedSkip ? " blocked" : ""}">${ICONS[record.vote]}</span><span class="verdict-text"><span><strong>${VOTE_LABEL[record.vote]}</strong> · ${ago(record.at, now)}</span>${
+          itemBlockedSkip ? `<span class="verdict-warn">This skip blocks the release.</span>` : ""
+        }${record.note ? `<span class="verdict-note">${escapeHtml(record.note)}</span>` : ""}</span></div>`;
+      } else {
+        verdict.hidden = true;
+        verdict.innerHTML = "";
+      }
+    }
+
+    if (item.setup) {
+      const setup = this.root.querySelector<HTMLElement>("[data-setup]");
+      if (setup) {
+        const safeVarsStart = vars.start ? safeNavUrl(vars.start) : null;
+        setup.className = `start ${vars.start ? "ready" : ""}`;
+        const title = setup.querySelector<HTMLElement>("[data-setup-title]");
+        if (title) title.textContent = vars.start ? "Start state ready" : "Needs a start state";
+        const sub = setup.querySelector<HTMLElement>("[data-setup-sub]");
+        if (sub) sub.textContent = vars.start ? (vars.brand ?? vars.start) : item.setup.label;
+        const setupBtn = setup.querySelector<HTMLButtonElement>("[data-setup-btn]");
+        let openLink = setup.querySelector<HTMLAnchorElement>("[data-setup-open]");
+        if (safeVarsStart) {
+          if (!openLink) {
+            openLink = document.createElement("a");
+            openLink.className = "btn ghost";
+            openLink.setAttribute("data-nav", "");
+            openLink.setAttribute("data-setup-open", "");
+            openLink.innerHTML = `Open${this.singleKbd("O")}`;
+            setup.insertBefore(openLink, setupBtn);
+          }
+          if (openLink.getAttribute("href") !== safeVarsStart) openLink.setAttribute("href", safeVarsStart);
+        } else if (openLink) {
+          openLink.remove();
+        }
+        if (setupBtn) {
+          setupBtn.className = `btn ${vars.start ? "ghost" : "primary"}`;
+          if (this.busy) setupBtn.setAttribute("aria-disabled", "true");
+          else setupBtn.removeAttribute("aria-disabled");
+          const nextHtml =
+            this.busy === item.setup.id
+              ? '<span class="spinner"></span>Creating'
+              : vars.start
+                ? `Recreate${this.singleKbd("R")}`
+                : `Create${this.singleKbd("R")}`;
+          if (setupBtn.innerHTML !== nextHtml) setupBtn.innerHTML = nextHtml;
+        }
+      }
+    }
+
+    const varsKey = JSON.stringify(vars);
+    if (varsKey !== this.renderedVarsKey) {
+      this.renderedVarsKey = varsKey;
+      const steps = this.root.querySelector<HTMLElement>("[data-steps]");
+      if (steps) steps.innerHTML = item.steps.map((step) => `<li><span>${fill(step, vars)}</span></li>`).join("");
+      const expectEl = this.root.querySelector<HTMLElement>("[data-expect]");
+      if (expectEl) expectEl.innerHTML = fill(item.expect, vars);
+    }
+
+    item.actions.forEach((action, index) => {
+      const btn = this.root.querySelector<HTMLButtonElement>(`[data-action-index="${index}"]`);
+      if (!btn) return;
+      if (this.busy) btn.setAttribute("aria-disabled", "true");
+      else btn.removeAttribute("aria-disabled");
+      const nextHtml = `${this.busy === action.id ? '<span class="spinner"></span>Running' : escapeHtml(action.label)}${index === 0 ? this.singleKbd("A") : ""}`;
+      if (btn.innerHTML !== nextHtml) btn.innerHTML = nextHtml;
+    });
+
+    const toast = this.root.querySelector<HTMLElement>("[data-toast]");
+    if (toast) {
+      toast.textContent = this.output;
+      toast.hidden = !this.output;
+    }
+
+    const errorEl = this.root.querySelector<HTMLElement>("[data-error]");
+    if (errorEl) {
+      errorEl.textContent = this.error;
+      errorEl.hidden = !this.error;
+    }
+
+    const textarea = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    if (textarea) {
+      textarea.placeholder = record?.vote === "fail" ? "" : "Note, needed to fail";
+      if (this.root.activeElement !== textarea && textarea.value !== note) {
+        textarea.value = note;
+      }
+    }
+
+    for (const v of ["pass", "fail", "skip"] as const) {
+      const btn = this.root.querySelector<HTMLButtonElement>(`[data-do="vote:${v}"]`);
+      if (!btn) continue;
+      const chosen = record?.vote === v;
+      btn.className = `vote ${v}${chosen ? " chosen" : ""}`;
+      btn.setAttribute("aria-pressed", String(chosen));
+    }
   }
 
   private render() {
@@ -662,210 +1087,26 @@ export class VersoOverlay extends HTMLElement {
     if (!this.drawer) this.shell();
     const item = this.item;
     const summary = summarize(manifest, this.saved.records);
-    const record = currentVote(this.saved.records, item);
     const vars = this.saved.vars[item.id] ?? {};
     const done = summary.passed + summary.failed + summary.skipped;
-    const prUrl =
-      manifest.repo && REPO_RE.test(manifest.repo) && Number.isInteger(item.pr)
-        ? `https://github.com/${manifest.repo}/pull/${item.pr}`
-        : "";
-    const start = vars.start || item.start;
-    const safeVarsStart = vars.start ? safeNavUrl(vars.start) : null;
-    const safeStart = start ? safeNavUrl(start) : null;
-    const note = this.drafts[item.id] ?? record?.note ?? "";
-    const panel = this.root.querySelector("[data-panel]") as HTMLElement;
-    const mode: ViewMode = this.help ? "help" : this.saved.detail ? "detail" : "list";
-    const sameView = this.lastView?.itemId === item.id && this.lastView?.mode === mode;
-    const detailScroll =
-      sameView && mode === "detail" ? (panel.querySelector<HTMLElement>(".detail")?.scrollTop ?? 0) : 0;
-    const listScroll = sameView && mode === "list" ? (panel.querySelector<HTMLElement>(".list")?.scrollTop ?? 0) : 0;
-    const focusTarget = this.captureFocus(panel);
-    const singleKeys = this.prefs.singleKeyShortcuts;
-    const singleKbd = (keys: string) => (singleKeys ? ` ${kbd(keys, { hidden: true })}` : "");
 
-    const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
-    const allDone = done === summary.total;
-    const blocked = summary.status === "fail";
-    launcher.className = `launcher ${summary.status}${allDone ? " done" : ""}`;
-    launcher.title = "Verso checklist (⌥V)";
-    launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
-      allDone ? (blocked ? ICONS.fail : ICONS.pass) : ICONS.mark
-    }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span><span class="sr"> checked</span></span><span class="launcher-label">Verso<span class="sr"> checklist</span> ${kbd("⌥", { hidden: true })}${kbd("V", { hidden: true })}</span>`;
+    this.renderChrome(manifest, summary, done);
 
-    const segments = manifest.items
-      .map((entry) => {
-        const vote = currentVote(this.saved.records, entry)?.vote ?? "open";
-        const blockedSkip = vote === "skip" && skipBlocks(entry);
-        return `<span class="seg ${vote}${blockedSkip ? " blocked" : ""}"></span>`;
-      })
-      .join("");
+    const viewKey = this.help ? "help" : this.saved.detail ? `detail:${item.id}` : "list";
+    const body = this.root.querySelector<HTMLElement>("[data-body]");
+    if (!body) return;
 
-    const now = new Date();
-    const rows = manifest.items
-      .map((entry, index) => {
-        const entryRecord = currentVote(this.saved.records, entry);
-        const vote = entryRecord?.vote ?? "open";
-        const blockedSkip = vote === "skip" && skipBlocks(entry);
-        const selected = index === this.saved.current;
-        const rowNoteText =
-          vote === "fail" && entryRecord?.note
-            ? entryRecord.note
-            : blockedSkip
-              ? entryRecord?.note
-                ? `Skip blocks the release · ${entryRecord.note}`
-                : "Skip blocks the release"
-              : "";
-        const rowNote = rowNoteText ? `<span class="row-note">${escapeHtml(rowNoteText)}</span>` : "";
-        const voteLabel = blockedSkip ? "Skipped — blocks release" : VOTE_LABEL[vote];
-        return `<li>
-          <button class="row ${vote}${blockedSkip ? " blocked" : ""}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}">
-            <span class="status ${vote}${blockedSkip ? " blocked" : ""}">${ICONS[vote]}</span>
-            <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span>${rowNote}</span>
-            ${entryRecord ? `<span class="row-when">${ago(entryRecord.at, now)}</span>` : entry.pr ? `<span class="row-meta">#${entry.pr}</span>` : ""}
-            ${singleKeys && index < 9 ? kbd(String(index + 1), { hidden: true }) : ""}
-            <span class="sr">${voteLabel}</span>
-          </button>
-        </li>`;
-      })
-      .join("");
-    this.popped = "";
-
-    const itemBlockedSkip = record?.vote === "skip" && skipBlocks(item);
-    const verdict = record
-      ? `<div class="verdict ${record.vote}${itemBlockedSkip ? " blocked" : ""}"><span class="status ${record.vote}${itemBlockedSkip ? " blocked" : ""}">${ICONS[record.vote]}</span><span class="verdict-text"><span><strong>${VOTE_LABEL[record.vote]}</strong> · ${ago(record.at, now)}</span>${
-          itemBlockedSkip ? `<span class="verdict-warn">This skip blocks the release.</span>` : ""
-        }${record.note ? `<span class="verdict-note">${escapeHtml(record.note)}</span>` : ""}</span></div>`
-      : "";
-
-    const blockedSkipText = summary.blockedSkips
-      ? `${summary.blockedSkips} blocking ${summary.blockedSkips === 1 ? "skip" : "skips"}`
-      : "";
-    const blockReasons = [
-      ...(summary.failed ? [`${summary.failed} failed`] : []),
-      ...(blockedSkipText ? [blockedSkipText] : []),
-    ];
-    const finished = allDone
-      ? `<div class="finished ${blocked ? "fail" : "pass"}">
-          <span class="status ${blocked ? "fail" : "pass"}">${blocked ? ICONS.fail : ICONS.pass}</span>
-          <span class="finished-text"><strong>${blocked ? `Release blocked: ${blockReasons.join(", ")}` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
-          <button class="btn primary" data-do="save">Save results${singleKbd("E")}</button>
-        </div>`
-      : "";
-
-    const setupBlock = item.setup
-      ? `<div class="start ${vars.start ? "ready" : ""}">
-          <div class="start-text">
-            <span class="start-title">${vars.start ? "Start state ready" : "Needs a start state"}</span>
-            <span class="start-sub">${vars.start ? escapeHtml(vars.brand ?? vars.start) : escapeHtml(item.setup.label)}</span>
-          </div>
-          ${safeVarsStart ? `<a class="btn ghost" href="${escapeHtml(safeVarsStart)}" data-nav>Open${singleKbd("O")}</a>` : ""}
-          <button class="btn ${vars.start ? "ghost" : "primary"}" data-do="setup:${escapeHtml(item.setup.id)}" ${this.busy ? "disabled" : ""}>
-            ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : vars.start ? `Recreate${singleKbd("R")}` : `Create${singleKbd("R")}`}
-          </button>
-        </div>`
-      : safeStart
-        ? `<div class="start ready"><div class="start-text"><span class="start-title">Start page</span><span class="start-sub">${escapeHtml(safeStart)}</span></div><a class="btn ghost" href="${escapeHtml(safeStart)}" data-nav>Open${singleKbd("O")}</a></div>`
-        : "";
-
-    const actions = item.actions
-      .map(
-        (action, index) =>
-          `<button class="btn ghost" data-do="action:${escapeHtml(action.id)}" ${this.busy ? "disabled" : ""}>${this.busy === action.id ? '<span class="spinner"></span>Running' : escapeHtml(action.label)}${index === 0 ? singleKbd("A") : ""}</button>`,
-      )
-      .join("");
-
-    const visibleShortcuts = singleKeys ? SHORTCUTS : SHORTCUTS.filter(([, , singleKey]) => !singleKey);
-    const helpRows = visibleShortcuts
-      .map(
-        ([keys, label]) =>
-          `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map((key) => kbd(key)).join("")}</span></li>`,
-      )
-      .join("");
-
-    const helpHint = singleKeys
-      ? `Shortcuts work while focus is in the panel. <span class="keys">${kbd("⌥")}${kbd("V")}</span> works everywhere.`
-      : `Single-key shortcuts are off. Arrow keys, ${kbd("↵")}, ${kbd("Esc")}, <span class="keys">${kbd("⌘")}${kbd("↵")}</span>, and <span class="keys">${kbd("⌥")}${kbd("V")}</span> still work.`;
-
-    const helpView = `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts">
-      <div class="help-setting">
-        <div class="help-setting-text">
-          <span id="verso-single-keys-label" class="help-setting-title">Single-key shortcuts</span>
-          <span id="verso-single-keys-desc" class="help-setting-desc">Use single letters and numbers while focus is in the panel</span>
-        </div>
-        <button type="button" role="switch" class="switch" data-do="toggle-single-keys" aria-checked="${singleKeys}" aria-labelledby="verso-single-keys-label" aria-describedby="verso-single-keys-desc"><span class="switch-thumb" aria-hidden="true"></span></button>
-      </div>
-      <h3>Keyboard</h3>
-      <ul>${helpRows}</ul>
-      <p class="hint">${helpHint}</p>
-    </section>`;
-
-    const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
-      <footer class="foot list-foot">
-        <span class="foot-hint">${singleKeys ? `${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check` : `${kbd("↵")} to open a check`}</span>
-        <span class="foot-actions"><button class="link" data-do="copy">Copy${singleKbd("C")}</button><button class="link" data-do="save">Save${singleKbd("E")}</button></span>
-      </footer>
-      ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
-
-    const detailView = `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
-        <div class="meta">
-          <button class="back" data-do="back" aria-keyshortcuts="Escape">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}<span class="sr"> Back to all checks</span></button>
-          ${item.tags.map((tag) => `<span class="tag ${escapeHtml(tag)}">${escapeHtml(tag)}</span>`).join("")}
-          ${prUrl ? `<a class="pr" href="${escapeHtml(prUrl)}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
-        </div>
-        <h2 class="item-title">${escapeHtml(item.title)}</h2>
-        ${verdict}
-        <code class="id">${escapeHtml(item.id)}</code>
-        ${setupBlock}
-        <h3 class="label">Steps</h3>
-        <ol class="steps">${item.steps.map((step) => `<li><span>${fill(step, vars)}</span></li>`).join("")}</ol>
-        <h3 class="label">Expected</h3>
-        <div class="expect">${fill(item.expect, vars)}</div>
-        ${
-          item.evidence.length
-            ? `<div class="label-row"><h3 class="label">What happened</h3><button class="link" data-do="mark">Clear</button></div><div class="evidence" data-evidence>${this.evidenceHtml()}</div>`
-            : ""
-        }
-        ${actions ? `<div class="actions">${actions}</div>` : ""}
-        ${this.output ? `<p class="toast" role="status">${escapeHtml(this.output)}</p>` : ""}
-      </section>
-      <footer class="dock">
-        ${this.error ? `<p class="error" role="alert">${escapeHtml(this.error)}</p>` : ""}
-        <label class="note"><span class="sr">Note</span><textarea data-note rows="1" placeholder="${record?.vote === "fail" ? "" : "Note, needed to fail"}">${escapeHtml(note)}</textarea></label>
-        <div class="votes" role="group" aria-label="Verdict">
-          <button class="vote pass${record?.vote === "pass" ? " chosen" : ""}" data-do="vote:pass" aria-pressed="${record?.vote === "pass"}">${ICONS.pass}Pass${singleKbd("P")}</button>
-          <button class="vote fail${record?.vote === "fail" ? " chosen" : ""}" data-do="vote:fail" aria-pressed="${record?.vote === "fail"}">${ICONS.fail}Fail${singleKbd("F")}</button>
-          <button class="vote skip${record?.vote === "skip" ? " chosen" : ""}" data-do="vote:skip" aria-pressed="${record?.vote === "skip"}" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip${singleKbd("S")}</button>
-        </div>
-        <div class="foot">
-          ${
-            skipBlocks(item)
-              ? `<span class="foot-warn">A skip here blocks the release</span>`
-              : `<span class="foot-hint">${singleKeys ? `${kbd("J")}${kbd("K")} next check · ` : ""}${kbd("Esc")} list</span>`
-          }
-          <span class="foot-actions"><button class="link" data-do="copy">Copy${singleKbd("C")}</button><button class="link" data-do="save">Save${singleKbd("E")}</button></span>
-        </div>
-      </footer>`;
-
-    panel.innerHTML = `
-      <header class="top">
-        <span class="brand">${ICONS.mark}</span>
-        <div class="heading">
-          <ui-drawer-title class="title">${escapeHtml(manifest.title)}</ui-drawer-title>
-          <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}${blockedSkipText ? ` · ${blockedSkipText}` : ""}</ui-drawer-description>
-        </div>
-        <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${singleKeys ? kbd("?", { hidden: true }) : '<span class="icon-glyph" aria-hidden="true">?</span>'}</button>
-        <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
-      </header>
-      <div class="segments" aria-hidden="true">${segments}</div>
-      ${this.help ? helpView : this.saved.detail ? detailView : listView}`;
-    if (sameView) {
-      const detailEl = panel.querySelector<HTMLElement>(".detail");
-      if (detailEl) detailEl.scrollTop = detailScroll;
-      const listEl = panel.querySelector<HTMLElement>(".list");
-      if (listEl) listEl.scrollTop = listScroll;
+    if (viewKey !== this.renderedView) {
+      this.renderedView = viewKey;
+      this.renderedVarsKey = "";
+      if (this.help) body.innerHTML = this.renderHelpHtml();
+      else if (this.saved.detail) body.innerHTML = this.renderDetailHtml(manifest, item, vars);
+      else body.innerHTML = this.renderListHtml(manifest);
     }
-    this.lastView = { itemId: item.id, mode };
-    this.restoreFocus(panel, focusTarget);
+
+    if (this.help) this.updateHelpView();
+    else if (this.saved.detail) this.updateDetailView(item, vars);
+    else this.updateListView(manifest, summary, done);
   }
 }
 

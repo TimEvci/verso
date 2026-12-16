@@ -945,12 +945,14 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     expect(root.querySelector("[data-detail]")).toBeTruthy();
   });
 
-  it("executes a single localStorage write and a single panel innerHTML update when clicking a list row", async () => {
+  it("executes a single localStorage write and a single body innerHTML update without replacing panel chrome when clicking a list row", async () => {
     const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
     const panel = root.querySelector<HTMLElement>("[data-panel]")!;
+    const body = root.querySelector<HTMLElement>("[data-body]")!;
     const setItemSpy = vi.spyOn(localStorage, "setItem");
 
-    let innerHtmlWrites = 0;
+    let panelWrites = 0;
+    let bodyWrites = 0;
     const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML")!;
     Object.defineProperty(panel, "innerHTML", {
       configurable: true,
@@ -958,7 +960,17 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
         return descriptor.get!.call(this);
       },
       set(value: string) {
-        innerHtmlWrites += 1;
+        panelWrites += 1;
+        descriptor.set!.call(this, value);
+      },
+    });
+    Object.defineProperty(body, "innerHTML", {
+      configurable: true,
+      get() {
+        return descriptor.get!.call(this);
+      },
+      set(value: string) {
+        bodyWrites += 1;
         descriptor.set!.call(this, value);
       },
     });
@@ -967,9 +979,223 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     row.click();
 
     expect(setItemSpy).toHaveBeenCalledTimes(1);
-    expect(innerHtmlWrites).toBe(1);
+    expect(panelWrites).toBe(0);
+    expect(bodyWrites).toBe(1);
     expect(root.querySelector("[data-detail]")).toBeTruthy();
     expect(root.activeElement?.hasAttribute("data-detail")).toBe(true);
+  });
+
+  it("keeps <ui-drawer-title> and <ui-drawer-description> mounted as the same DOM nodes across renders", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
+    const title = root.querySelector("ui-drawer-title");
+    const description = root.querySelector("ui-drawer-description");
+    expect(title).toBeTruthy();
+    expect(description).toBeTruthy();
+    expect(title?.textContent).toBe("Test Checklist");
+    expect(description?.textContent).toContain("0 of 2 checked");
+
+    // List -> Detail
+    root.querySelector<HTMLButtonElement>('[data-row="0"]')?.click();
+    await flushMicrotasks();
+    expect(root.querySelector("ui-drawer-title")).toBe(title);
+    expect(root.querySelector("ui-drawer-description")).toBe(description);
+
+    // Detail -> Help -> Detail
+    root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    await flushMicrotasks();
+    expect(root.querySelector("ui-drawer-title")).toBe(title);
+    expect(root.querySelector("ui-drawer-description")).toBe(description);
+
+    root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    await flushMicrotasks();
+    expect(root.querySelector("ui-drawer-title")).toBe(title);
+    expect(root.querySelector("ui-drawer-description")).toBe(description);
+
+    // Vote + Copy + Save
+    root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]')?.click();
+    await flushMicrotasks();
+    expect(root.querySelector("ui-drawer-title")).toBe(title);
+    expect(root.querySelector("ui-drawer-description")).toBe(description);
+    expect(description?.textContent).toContain("1 of 2 checked");
+
+    root.querySelector<HTMLButtonElement>('[data-do="copy"]')?.click();
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>('[data-do="save"]')?.click();
+    await flushMicrotasks();
+    expect(root.querySelector("ui-drawer-title")).toBe(title);
+    expect(root.querySelector("ui-drawer-description")).toBe(description);
+  });
+
+  it("restores focus to [data-launcher] when closing via Escape or <ui-drawer-close>", async () => {
+    const { overlay, root } = await mountOverlay({ folded: true, current: 0 });
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
+    launcher.focus();
+    launcher.click();
+    await flushMicrotasks();
+
+    const row0 = root.querySelector<HTMLButtonElement>('[data-row="0"]')!;
+    row0.focus();
+    pressKey(row0, "Escape", { code: "Escape" });
+    await flushMicrotasks();
+
+    expect(document.activeElement).toBe(overlay);
+    expect(root.activeElement).toBe(launcher);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Re-open via launcher and close via <ui-drawer-close>
+    launcher.click();
+    await flushMicrotasks();
+    const closeBtn = root.querySelector<HTMLButtonElement>("ui-drawer-close button")!;
+    closeBtn.focus();
+    closeBtn.click();
+    await flushMicrotasks();
+
+    expect(document.activeElement).toBe(overlay);
+    expect(root.activeElement).toBe(launcher);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("restores focus to host-page opener on Alt+V / Escape close, or falls back to [data-launcher]", async () => {
+    const hostButton = document.createElement("button");
+    hostButton.textContent = "Host action";
+    document.body.append(hostButton);
+
+    const { overlay, root } = await mountOverlay({ folded: true, current: 0 });
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
+
+    // Open with Alt+V from host button, close with Escape
+    hostButton.focus();
+    expect(document.activeElement).toBe(hostButton);
+    pressKey(hostButton, "v", { code: "KeyV", altKey: true });
+    await flushMicrotasks();
+
+    const row0 = root.querySelector<HTMLButtonElement>('[data-row="0"]')!;
+    row0.focus();
+    pressKey(row0, "Escape", { code: "Escape" });
+    await flushMicrotasks();
+
+    expect(document.activeElement).toBe(hostButton);
+
+    // Open with Alt+V from host button, close with Alt+V
+    pressKey(hostButton, "v", { code: "KeyV", altKey: true });
+    await flushMicrotasks();
+    pressKey(document, "v", { code: "KeyV", altKey: true });
+    await flushMicrotasks();
+    expect(document.activeElement).toBe(hostButton);
+
+    // Open with Alt+V from host button, remove host button before closing -> fall back to [data-launcher]
+    pressKey(hostButton, "v", { code: "KeyV", altKey: true });
+    await flushMicrotasks();
+    hostButton.remove();
+    pressKey(document, "v", { code: "KeyV", altKey: true });
+    await flushMicrotasks();
+
+    expect(document.activeElement).toBe(overlay);
+    expect(root.activeElement).toBe(launcher);
+  });
+
+  it("manages focus cleanly when toggling help via ? and via clicking the help toggle", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 1, detail: false });
+    const row1 = root.querySelector<HTMLButtonElement>('[data-row="1"]')!;
+    const helpToggle = root.querySelector<HTMLButtonElement>('[data-do="help"]')!;
+
+    // Keyboard ? moves focus to section.help, Escape restores prior control
+    row1.focus();
+    pressKey(row1, "?", { code: "Slash", shiftKey: true });
+    await flushMicrotasks();
+
+    const helpSection = root.querySelector<HTMLElement>("[data-help]")!;
+    expect(helpSection.getAttribute("tabindex")).toBe("0");
+    expect(helpToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(root.activeElement).toBe(helpSection);
+
+    pressKey(helpSection, "Escape", { code: "Escape" });
+    await flushMicrotasks();
+
+    expect(helpToggle.getAttribute("aria-pressed")).toBe("false");
+    expect(root.activeElement?.getAttribute("data-row")).toBe("1");
+
+    // Keyboard ? then ? again also restores prior control
+    const restoredRow1 = root.querySelector<HTMLButtonElement>('[data-row="1"]')!;
+    pressKey(restoredRow1, "?", { code: "Slash", shiftKey: true });
+    await flushMicrotasks();
+    expect(root.activeElement?.hasAttribute("data-help")).toBe(true);
+
+    pressKey(root.activeElement as HTMLElement, "?", { code: "Slash", shiftKey: true });
+    await flushMicrotasks();
+    expect(root.activeElement?.getAttribute("data-row")).toBe("1");
+
+    // Clicking the help toggle moves focus into the scrollable help region and restores focus on close
+    helpToggle.focus();
+    helpToggle.click();
+    await flushMicrotasks();
+    expect(helpToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(root.activeElement).toBe(root.querySelector("[data-help]"));
+
+    helpToggle.click();
+    await flushMicrotasks();
+    expect(helpToggle.getAttribute("aria-pressed")).toBe("false");
+    expect(root.activeElement?.getAttribute("data-row")).toBe("1");
+  });
+
+  it("preserves exact DOM node focus during Copy, Save, Setup (including busy), Action, and final-check vote", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
+
+    // List view: Copy and Save keep focus on the exact button instance
+    const listCopy = root.querySelector<HTMLButtonElement>('[data-do="copy"]')!;
+    listCopy.focus();
+    listCopy.click();
+    await flushMicrotasks();
+    expect(root.activeElement).toBe(listCopy);
+    expect(root.querySelector('[role="status"]')?.textContent).toBe("Results copied as Markdown.");
+
+    const listSave = root.querySelector<HTMLButtonElement>('.list-foot [data-do="save"]')!;
+    listSave.focus();
+    listSave.click();
+    await flushMicrotasks();
+    expect(root.activeElement).toBe(listSave);
+    expect(root.querySelector('[role="status"]')?.textContent).toBe("Results saved to verso-results.md");
+
+    // Detail view item 0: Setup (busy and complete) and Action keep focus on the exact button instance
+    root.querySelector<HTMLButtonElement>('[data-row="0"]')?.click();
+    await flushMicrotasks();
+
+    const pendingSetup = deferred<Response>();
+    fetchMock.mockImplementationOnce(() => pendingSetup.promise);
+    const setupBtn = root.querySelector<HTMLButtonElement>('[data-do="setup:seed"]')!;
+    setupBtn.focus();
+    setupBtn.click();
+    expect(root.activeElement).toBe(setupBtn);
+    expect(setupBtn.getAttribute("aria-disabled")).toBe("true");
+    pendingSetup.resolve(
+      jsonResponse({ code: 0, stdout: "seeded", stderr: "", json: { vars: { brand: "Acme" }, start: "/acme" } }),
+    );
+    await flushMicrotasks();
+    expect(root.activeElement).toBe(setupBtn);
+    expect(setupBtn.hasAttribute("aria-disabled")).toBe(false);
+    expect(root.querySelector("[data-setup]")?.classList.contains("ready")).toBe(true);
+    expect(root.querySelector<HTMLAnchorElement>("[data-setup-open]")?.getAttribute("href")).toBe("/acme");
+
+    const actionBtn = root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')!;
+    actionBtn.focus();
+    actionBtn.click();
+    await flushMicrotasks();
+    expect(root.activeElement).toBe(actionBtn);
+    expect(root.querySelector('[role="status"]')?.textContent).toBe("pong");
+
+    // Navigate to final check (item 1) and vote Pass -> stays on the exact Pass button instance
+    root.querySelector<HTMLButtonElement>('[data-do="back"]')?.click();
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>('[data-row="1"]')?.click();
+    await flushMicrotasks();
+
+    const passBtn = root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]')!;
+    passBtn.focus();
+    passBtn.click();
+    await flushMicrotasks();
+    expect(root.activeElement).toBe(passBtn);
+    expect(passBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(root.querySelector("[data-sub]")?.textContent).toContain("1 of 2 checked");
   });
 });
 
