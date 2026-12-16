@@ -43,6 +43,34 @@ describe("the overlay styles", () => {
     expect(rule(".vote")).toMatch(/background: var\(--control\)/);
   });
 
+  it("keeps shared text and failure tokens at or above WCAG 2.2 AA 4.5:1 contrast across surfaces", () => {
+    expect(lightBlock, "light :host block").toBeTruthy();
+    expect(darkBlock, "dark :host block").toBeTruthy();
+
+    const foregrounds = ["--text", "--text-2", "--text-3", "--fail"] as const;
+    const surfaces = ["--bg", "--bg-2", "--bg-3", "--control", "--hover"] as const;
+
+    for (const [theme, block] of [
+      ["light", lightBlock],
+      ["dark", darkBlock],
+    ] as const) {
+      const tokens = parseTokens(block);
+      for (const fg of foregrounds) {
+        expect(tokens[fg], `${theme} ${fg}`).toMatch(/^#[0-9a-f]{6}$/i);
+        for (const bg of surfaces) {
+          expect(tokens[bg], `${theme} ${bg}`).toMatch(/^#[0-9a-f]{6}$/i);
+          const ratio = contrastRatio(tokens[fg]!, tokens[bg]!);
+          expect(ratio, `${theme} ${fg} (${tokens[fg]}) on ${bg} (${tokens[bg]})`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      expect(tokens["--on-status"], `${theme} --on-status`).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(
+        contrastRatio(tokens["--fail"]!, tokens["--on-status"]!),
+        `${theme} --fail (${tokens["--fail"]}) against --on-status (${tokens["--on-status"]})`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it("enforces 24px default and 44px coarse-pointer minimum target sizes via --target-min", () => {
     expect(rule(":host")).toMatch(/--target-min:\s*24px/);
 
