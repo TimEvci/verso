@@ -1,19 +1,119 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, type FSWatcher, readFileSync, statSync, watch } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createReadStream, type FSWatcher, readFileSync, watch } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { parse as parseYaml } from "yaml";
 import { findCommand, type Manifest, parseManifest } from "./manifest";
+import { validateEvidenceRegex } from "./regex";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMMAND_TIMEOUT_MS = 180_000;
-const MAX_EVIDENCE_BYTES = 256 * 1024;
 const WATCH_DEBOUNCE_MS = 30;
+export const MAX_EVIDENCE_BYTES = 256 * 1024;
+export const MAX_EVIDENCE_LINE_LENGTH = 16 * 1024;
+export const MAX_EVIDENCE_TIME_MS = 200;
+export const MAX_RESULTS_BYTES = 1024 * 1024;
+
+export class PayloadTooLargeError extends Error {}
+
+const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+export function isAllowedHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader || /[\s@/?#\\]/.test(hostHeader)) return false;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return false;
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return ALLOWED_HOSTS.has(hostname);
+  } catch {
+    return false;
+  }
+}
 
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
+
+interface FileStatKey {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+}
+
+interface ManifestSnapshot {
+  stat: FileStatKey;
+  manifest: Manifest;
+  appOrigin: string;
+  cors: Record<string, string>;
+  sanitizedJson: string;
+}
+
+interface BundleSnapshot {
+  stat: FileStatKey;
+  content: Buffer;
+  gzip: Buffer;
+  etag: string;
+}
+
+const sameStat = (a: FileStatKey, b: FileStatKey) =>
+  a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+
+const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+
+async function fileStat(file: string): Promise<{ size: number; ino: number } | undefined> {
+  try {
+    const stats = await stat(file);
+    return { size: stats.size, ino: stats.ino };
+  } catch (error) {
+    if (isEnoent(error)) return undefined;
+    throw error;
+  }
+}
+
+async function fileSize(file: string): Promise<number | undefined> {
+  return (await fileStat(file))?.size;
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function nearestExistingDir(filePath: string): Promise<string> {
+  let dir = path.dirname(filePath);
+  while (!(await pathExists(dir))) {
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return dir;
+}
+
+function sanitizeManifest(manifest: Manifest) {
+  const { cwd: _cwd, ...rest } = manifest;
+  return {
+    ...rest,
+    items: rest.items.map(({ setup, actions, ...item }) => ({
+      ...item,
+      setup: setup && { id: setup.id, label: setup.label },
+      actions: actions.map(({ id, label }) => ({ id, label })),
+    })),
+  };
+}
 
 export function loadManifest(file: string): Manifest {
   return parseManifest(parseYaml(readFileSync(file, "utf8")), hash);
@@ -25,68 +125,56 @@ export interface EvidenceEntry {
   groups: Record<string, string>;
 }
 
-export interface ReadEvidenceResult {
-  offset: number;
-  entries: EvidenceEntry[];
-  truncated: boolean;
-  ino?: number;
+async function readEvidenceInternal(
+  file: string,
+  match: string | RegExp,
+  offset: number,
+): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean; ino?: number }> {
+  const stats = await fileStat(file);
+  if (stats === undefined) return { offset: 0, entries: [], reset: true };
+  const { size, ino } = stats;
+  const reset = offset > size;
+  const start = reset ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
+  if (start >= size) return { offset: size, entries: [], reset, ino };
+  const chunks: Buffer[] = [];
+  for await (const chunk of createReadStream(file, { start, end: size - 1 })) {
+    chunks.push(chunk as Buffer);
+  }
+  let pattern: RegExp;
+  if (typeof match === "string") {
+    const check = validateEvidenceRegex(match);
+    if (!check.ok) throw new Error(check.reason);
+    pattern = new RegExp(match);
+  } else {
+    pattern = match;
+  }
+  const buffer = Buffer.concat(chunks);
+  const lastNewline = buffer.lastIndexOf(0x0a);
+  if (lastNewline === -1) return { offset: start, entries: [], reset, ino };
+  const entries: EvidenceEntry[] = [];
+  const lines = buffer.subarray(0, lastNewline).toString("utf8").split("\n");
+  const startedAt = performance.now();
+  for (let line = 0; line < lines.length; line++) {
+    if (performance.now() - startedAt > MAX_EVIDENCE_TIME_MS) break;
+    const rawLine = lines[line]!;
+    const text = rawLine.length > MAX_EVIDENCE_LINE_LENGTH ? rawLine.slice(0, MAX_EVIDENCE_LINE_LENGTH) : rawLine;
+    const found = pattern.exec(text);
+    if (!found) continue;
+    const groups = Object.fromEntries(
+      Object.entries(found.groups ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    );
+    entries.push({ line, text: found[0], groups });
+  }
+  return { offset: start + lastNewline + 1, entries, reset, ino };
 }
 
 export async function readEvidence(
   file: string,
-  match: string | RegExp,
+  match: string,
   offset: number,
-  options?: { completeLinesOnly?: boolean },
-): Promise<ReadEvidenceResult> {
-  let size: number;
-  let ino: number;
-  try {
-    const stat = statSync(file);
-    size = stat.size;
-    ino = stat.ino;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { offset: 0, entries: [], truncated: offset > 0 };
-    }
-    throw error;
-  }
-  const truncated = offset > size;
-  const start = truncated ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
-  if (start >= size) return { offset: size, entries: [], truncated, ino };
-  const chunks: Buffer[] = [];
-  try {
-    for await (const chunk of createReadStream(file, { start, end: size - 1 })) {
-      chunks.push(chunk as Buffer);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { offset: 0, entries: [], truncated: offset > 0 };
-    }
-    throw error;
-  }
-  const raw = Buffer.concat(chunks);
-  let slice = raw;
-  let nextOffset = size;
-  if (options?.completeLinesOnly) {
-    const lastNewline = raw.lastIndexOf(0x0a);
-    if (lastNewline === -1) return { offset: start, entries: [], truncated, ino };
-    slice = raw.subarray(0, lastNewline);
-    nextOffset = start + lastNewline + 1;
-  }
-  const pattern = match instanceof RegExp ? match : new RegExp(match);
-  const entries: EvidenceEntry[] = [];
-  slice
-    .toString("utf8")
-    .split("\n")
-    .forEach((text, line) => {
-      const found = pattern.exec(text);
-      if (!found) return;
-      const groups = Object.fromEntries(
-        Object.entries(found.groups ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
-      );
-      entries.push({ line, text: found[0], groups });
-    });
-  return { offset: nextOffset, entries, truncated, ino };
+): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
+  const { offset: nextOffset, entries, reset } = await readEvidenceInternal(file, match, offset);
+  return { offset: nextOffset, entries, reset };
 }
 
 interface StreamSourceState {
@@ -97,17 +185,7 @@ interface StreamSourceState {
   ino?: number;
 }
 
-function nearestExistingDir(filePath: string): string {
-  let dir = path.dirname(filePath);
-  while (!existsSync(dir)) {
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return dir;
-}
-
-function sendSse(response: ServerResponse, event: "snapshot" | "append" | "reset", payload: unknown) {
+function sendSse(response: ServerResponse, event: string, payload: unknown) {
   if (response.writableEnded || response.destroyed) return;
   response.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
 }
@@ -124,12 +202,14 @@ function parseStreamSources(
   const seen = new Set<string>();
   const sources: StreamSourceState[] = [];
   for (const param of rawParams) {
-    const sep = param.indexOf(":");
-    const name = sep >= 0 ? param.slice(0, sep) : param;
-    const rawOffset = sep >= 0 ? param.slice(sep + 1) : "0";
+    const colon = param.indexOf(":");
+    const name = (colon >= 0 ? param.slice(0, colon) : param).trim();
+    const rawOffset = colon >= 0 ? param.slice(colon + 1) : "0";
     if (!name || seen.has(name)) continue;
     const def = manifest.evidence[name];
     if (!def) return { ok: false, status: 404, error: `No such evidence source: ${name}` };
+    const check = validateEvidenceRegex(def.match);
+    if (!check.ok) return { ok: false, status: 400, error: check.reason };
     const parsedOffset = Number(rawOffset);
     const cursor = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
     seen.add(name);
@@ -175,16 +255,46 @@ function lastJsonLine(output: string): unknown {
   return undefined;
 }
 
-async function body(request: IncomingMessage): Promise<string> {
+async function body(request: IncomingMessage, maxBytes = MAX_RESULTS_BYTES): Promise<string> {
+  const contentLength = request.headers["content-length"];
+  if (contentLength !== undefined) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new PayloadTooLargeError(`Request body exceeds ${maxBytes} bytes`);
+    }
+  }
   const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
+  let totalBytes = 0;
+  for await (const chunk of request) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.byteLength;
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError(`Request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
 export interface ServeOptions {
   manifestFile: string;
   port: number;
   resultsDir: string;
+  bundleFile?: string;
+}
+
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  return header
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  const value = Array.isArray(header) ? header.join(",") : (header ?? "");
+  return /\bgzip\b/i.test(value);
 }
 
 export function resolveResultsFile(resultsDir: string, manifestId: string): string | null {
@@ -205,28 +315,128 @@ export function resolveResultsFile(resultsDir: string, manifestId: string): stri
   return file;
 }
 
-export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
+export function createVersoServer({
+  manifestFile,
+  resultsDir,
+  bundleFile = path.join(ROOT, "dist", "verso.js"),
+}: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
+  let cachedManifest: ManifestSnapshot | undefined;
+  let inFlightManifest: { token: object; stat: FileStatKey; promise: Promise<ManifestSnapshot> } | undefined;
+
+  let cachedBundle: BundleSnapshot | undefined;
+  let inFlightBundle: { token: object; stat: FileStatKey; promise: Promise<BundleSnapshot | undefined> } | undefined;
+
+  async function getManifestSnapshot(): Promise<ManifestSnapshot> {
+    let info: FileStatKey;
+    try {
+      const stats = await stat(manifestFile);
+      info = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+    } catch (error) {
+      cachedManifest = undefined;
+      throw error;
+    }
+    if (cachedManifest && sameStat(cachedManifest.stat, info)) return cachedManifest;
+    if (inFlightManifest && sameStat(inFlightManifest.stat, info)) return inFlightManifest.promise;
+
+    const token = {};
+    const promise = (async () => {
+      try {
+        const raw = await readFile(manifestFile, "utf8");
+        const manifest = parseManifest(parseYaml(raw), hash);
+        const appOrigin = new URL(manifest.app).origin;
+        const cors = {
+          "access-control-allow-origin": appOrigin,
+          "access-control-allow-methods": "GET, POST",
+          "access-control-allow-headers": "content-type",
+          vary: "origin",
+        };
+        const snapshot: ManifestSnapshot = {
+          stat: info,
+          manifest,
+          appOrigin,
+          cors,
+          sanitizedJson: JSON.stringify(sanitizeManifest(manifest)),
+        };
+        if (inFlightManifest?.token === token) {
+          cachedManifest = snapshot;
+        }
+        return snapshot;
+      } catch (error) {
+        cachedManifest = undefined;
+        throw error;
+      } finally {
+        if (inFlightManifest?.token === token) {
+          inFlightManifest = undefined;
+        }
+      }
+    })();
+
+    inFlightManifest = { token, stat: info, promise };
+    return promise;
+  }
+
+  async function getBundle(): Promise<BundleSnapshot | undefined> {
+    let info: FileStatKey;
+    try {
+      const stats = await stat(bundleFile);
+      info = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+    } catch (error) {
+      if (isEnoent(error)) {
+        cachedBundle = undefined;
+        return undefined;
+      }
+      throw error;
+    }
+    if (cachedBundle && sameStat(cachedBundle.stat, info)) return cachedBundle;
+    if (inFlightBundle && sameStat(inFlightBundle.stat, info)) return inFlightBundle.promise;
+
+    const token = {};
+    const promise = (async () => {
+      try {
+        const content = await readFile(bundleFile);
+        const etag = `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
+        const snapshot: BundleSnapshot = { stat: info, content, gzip: gzipSync(content), etag };
+        if (inFlightBundle?.token === token) {
+          cachedBundle = snapshot;
+        }
+        return snapshot;
+      } catch (error) {
+        if (isEnoent(error)) {
+          cachedBundle = undefined;
+          return undefined;
+        }
+        throw error;
+      } finally {
+        if (inFlightBundle?.token === token) {
+          inFlightBundle = undefined;
+        }
+      }
+    })();
+
+    inFlightBundle = { token, stat: info, promise };
+    return promise;
+  }
+
   const activeStreams = new Set<() => void>();
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
-    const send = (status: number, payload: unknown, type = "application/json") => {
-      response.writeHead(status, { "content-type": type, ...cors });
-      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
-    };
-    let manifest: Manifest;
+    if (!isAllowedHost(request.headers.host)) {
+      response.writeHead(403, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Forbidden host" }));
+      return;
+    }
+    let snapshot: ManifestSnapshot;
     try {
-      manifest = loadManifest(manifestFile);
+      snapshot = await getManifestSnapshot();
     } catch (error) {
       response.writeHead(500, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: (error as Error).message }));
       return;
     }
-    const appOrigin = new URL(manifest.app).origin;
-    const cors = {
-      "access-control-allow-origin": appOrigin,
-      "access-control-allow-methods": "GET, POST",
-      "access-control-allow-headers": "content-type",
-      vary: "origin",
+    const { manifest, appOrigin, cors } = snapshot;
+    const send = (status: number, payload: unknown, type = "application/json") => {
+      response.writeHead(status, { "content-type": type, ...cors });
+      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
     };
     const url = new URL(request.url ?? "/", "http://verso.local");
     if (request.method === "OPTIONS") return send(204, "", "text/plain");
@@ -235,20 +445,32 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     }
 
     if (request.method === "GET" && url.pathname === "/verso.js") {
-      const file = path.join(ROOT, "dist", "verso.js");
-      if (!existsSync(file)) return send(404, "Run npm run build first", "text/plain");
-      return send(200, readFileSync(file, "utf8"), "text/javascript");
+      const bundle = await getBundle();
+      if (bundle === undefined) return send(404, "Run npm run build first", "text/plain");
+      const headers: Record<string, string> = {
+        ...cors,
+        vary: "origin, accept-encoding",
+        "cache-control": "no-cache",
+        etag: bundle.etag,
+      };
+      if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
+        response.writeHead(304, headers);
+        response.end();
+        return;
+      }
+      const gzip = acceptsGzip(request.headers["accept-encoding"]);
+      const payload = gzip ? bundle.gzip : bundle.content;
+      headers["content-type"] = "text/javascript";
+      headers["content-length"] = String(payload.length);
+      if (gzip) headers["content-encoding"] = "gzip";
+      response.writeHead(200, headers);
+      response.end(payload);
+      return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {
-      const { cwd: _cwd, ...rest } = manifest;
-      return send(200, {
-        ...rest,
-        items: rest.items.map(({ setup, actions, ...item }) => ({
-          ...item,
-          setup: setup && { id: setup.id, label: setup.label },
-          actions: actions.map(({ id, label }) => ({ id, label })),
-        })),
-      });
+      response.writeHead(200, { "content-type": "application/json", ...cors });
+      response.end(snapshot.sanitizedJson);
+      return;
     }
     if (request.method === "GET" && url.pathname === "/evidence/stream") {
       const parsed = parseStreamSources(url, manifest, baseDir);
@@ -262,7 +484,10 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       response.flushHeaders?.();
 
       let closed = false;
-      const watchers = new Map<string, { watcher?: FSWatcher; timer?: ReturnType<typeof setTimeout>; reading: boolean; pending: boolean }>();
+      const watchers = new Map<
+        string,
+        { watcher?: FSWatcher; timer?: ReturnType<typeof setTimeout>; attachGen: number; reading: boolean; pending: boolean }
+      >();
 
       const cleanup = () => {
         if (closed) return;
@@ -301,7 +526,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
           for (const source of sources) {
             if (closed) return;
             const prevIno = source.ino;
-            let result = await readEvidence(source.file, source.pattern, source.cursor, { completeLinesOnly: true });
+            let result = await readEvidenceInternal(source.file, source.pattern, source.cursor);
             if (closed) return;
             if (isSnapshot) {
               source.cursor = result.offset;
@@ -310,14 +535,18 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
               continue;
             }
             const replaced = prevIno !== undefined && result.ino !== undefined && result.ino !== prevIno;
-            if (replaced && !result.truncated && source.cursor > 0) {
-              result = await readEvidence(source.file, source.pattern, 0, { completeLinesOnly: true });
+            if (replaced && !result.reset && source.cursor > 0) {
+              result = await readEvidenceInternal(source.file, source.pattern, 0);
               if (closed) return;
             }
-            if (replaced || result.truncated) {
+            if (replaced || result.reset) {
+              const unchangedEmpty =
+                !replaced && result.entries.length === 0 && result.offset === 0 && source.cursor === 0 && prevIno === undefined;
               source.cursor = result.offset;
               source.ino = result.ino;
-              sendSse(response, "reset", { source: source.name, offset: result.offset, entries: result.entries });
+              if (!unchangedEmpty) {
+                sendSse(response, "reset", { source: source.name, offset: result.offset, entries: result.entries });
+              }
             } else {
               source.cursor = result.offset;
               source.ino = result.ino;
@@ -345,49 +574,62 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
         }, WATCH_DEBOUNCE_MS);
       };
 
-      const attachWatcher = (filePath: string, sources: StreamSourceState[]) => {
+      const attachWatcher = async (filePath: string, sources: StreamSourceState[]) => {
         const state = watchers.get(filePath);
         if (!state || closed) return;
+        const gen = ++state.attachGen;
         state.watcher?.close();
         state.watcher = undefined;
 
-        const targetExists = existsSync(filePath);
-        const watchTarget = targetExists ? filePath : nearestExistingDir(filePath);
+        const targetExists = await pathExists(filePath);
+        if (closed || state.attachGen !== gen) return;
+        const watchTarget = targetExists ? filePath : await nearestExistingDir(filePath);
+        if (closed || state.attachGen !== gen) return;
         const watchingFile = targetExists;
         try {
           const watcher = watch(watchTarget, (eventType) => {
-            if (closed) return;
+            if (closed || state.attachGen !== gen) return;
             if (watchingFile) {
               if (eventType === "rename") {
-                attachWatcher(filePath, sources);
+                void attachWatcher(filePath, sources);
               }
               schedule(filePath, sources);
             } else {
-              if (existsSync(filePath)) {
-                attachWatcher(filePath, sources);
-                schedule(filePath, sources);
-              } else if (nearestExistingDir(filePath) !== watchTarget) {
-                attachWatcher(filePath, sources);
-              }
+              void (async () => {
+                if (closed || state.attachGen !== gen) return;
+                if (await pathExists(filePath)) {
+                  if (closed || state.attachGen !== gen) return;
+                  void attachWatcher(filePath, sources);
+                  schedule(filePath, sources);
+                } else if ((await nearestExistingDir(filePath)) !== watchTarget) {
+                  if (closed || state.attachGen !== gen) return;
+                  void attachWatcher(filePath, sources);
+                }
+              })();
             }
           });
           watcher.on("error", () => {
-            if (closed) return;
-            attachWatcher(filePath, sources);
+            if (closed || state.attachGen !== gen) return;
+            void attachWatcher(filePath, sources);
             schedule(filePath, sources);
           });
+          if (closed || state.attachGen !== gen) {
+            watcher.close();
+            return;
+          }
           state.watcher = watcher;
         } catch {
-          if (!closed && watchingFile) {
-            attachWatcher(filePath, sources);
+          if (!closed && watchingFile && state.attachGen === gen) {
+            void attachWatcher(filePath, sources);
           }
         }
       };
 
-      for (const [filePath, sources] of byFile) {
-        watchers.set(filePath, { reading: false, pending: false });
-        attachWatcher(filePath, sources);
+      for (const filePath of byFile.keys()) {
+        watchers.set(filePath, { attachGen: 0, reading: false, pending: false });
       }
+      await Promise.all([...byFile.entries()].map(([filePath, sources]) => attachWatcher(filePath, sources)));
+      if (closed) return;
       await Promise.all([...byFile.entries()].map(([filePath, sources]) => processFile(filePath, sources, true)));
       return;
     }
@@ -397,9 +639,8 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       if (!source) return send(404, { error: "No such evidence source" });
       const offset = Number(url.searchParams.get("offset") ?? "-1");
       const file = path.resolve(baseDir, source.file);
-      if (offset < 0) return send(200, { offset: existsSync(file) ? statSync(file).size : 0, entries: [] });
-      const { offset: nextOffset, entries } = await readEvidence(file, source.match, offset);
-      return send(200, { offset: nextOffset, entries });
+      if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
+      return send(200, await readEvidence(file, source.match, offset));
     }
     const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
     if (request.method === "POST" && run) {
@@ -411,7 +652,18 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     if (request.method === "POST" && url.pathname === "/results") {
       const file = resolveResultsFile(resultsDir, manifest.id);
       if (!file) return send(400, { error: "Invalid results file path" });
-      const markdown = await body(request);
+      let markdown: string;
+      try {
+        markdown = await body(request, MAX_RESULTS_BYTES);
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          request.resume();
+          response.writeHead(413, { "content-type": "application/json", ...cors });
+          response.end(JSON.stringify({ error: "Payload too large" }));
+          return;
+        }
+        throw error;
+      }
       await mkdir(path.resolve(resultsDir), { recursive: true });
       await writeFile(file, markdown);
       return send(200, { file });
