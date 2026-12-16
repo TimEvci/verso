@@ -74,6 +74,13 @@ describe("the overlay styles", () => {
     }
   });
 
+  it("hides only keyboard hints on coarse pointers, keeping blocking skip warnings visible", () => {
+    const coarse = overlayCss.match(/@media \(pointer: coarse\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
+    expect(coarse).toContain(".foot-hint { visibility: hidden; }");
+    expect(coarse).not.toContain(".foot > span:first-child");
+    expect(coarse).not.toContain(".foot-warn");
+  });
+
   it("gives control edges, strong edges, and focus rings at least 3:1 contrast against all surfaces in light and dark modes", () => {
     const themes = [
       { name: "light", tokens: parseTokens(lightBlock) },
