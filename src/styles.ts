@@ -57,6 +57,7 @@ export const overlayCss = `
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 svg { width: 14px; height: 14px; flex: none; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: 6px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
@@ -115,7 +116,7 @@ ui-drawer-handle { display: flex; justify-content: center; padding: 6px 0 0; }
 ui-drawer-handle button { width: 56px; height: 20px; padding: 0; border: 0; background: transparent; position: relative; cursor: grab; }
 ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12px; border-radius: 999px; background: var(--border-2); }
 
-.panel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.panel, .body { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 
 .top { display: flex; align-items: center; gap: 10px; padding: 12px 12px 10px 16px; }
 .brand { color: var(--text); }
@@ -140,7 +141,7 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .list { list-style: none; margin: 0; padding: 4px 8px 8px; overflow-y: auto; min-height: 0; }
 .list-foot { border-top: 1px solid var(--border); padding: 8px 12px 10px 16px; }
 .list-toast { margin: 0 12px 12px; }
-.detail:focus { outline: none; }
+.detail:focus, .help:focus { outline: none; }
 .back {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; margin-right: 2px;
   border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text-2);
@@ -237,7 +238,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .btn:active, .vote:active, .back:active { background: var(--control-press); box-shadow: none; }
 .btn.primary { border-color: var(--control-strong); font-weight: 600; }
 .btn.primary:hover { border-color: var(--text-3); }
-.btn:disabled { opacity: .55; cursor: default; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: .55; cursor: default; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .link { border: 0; background: none; padding: 0; color: var(--text-3); font: inherit; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
 .link:hover { color: var(--text); }
