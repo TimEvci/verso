@@ -1,5 +1,5 @@
 import "@ui-sdk/web/drawer";
-import uiCss from "../node_modules/@ui-sdk/web/browser/web.css";
+import uiCss from "./drawer.css";
 import { type KeyAction, keyAction, SHORTCUTS } from "./keys";
 import type { Item, Manifest, Vote } from "./manifest";
 import { castVote, currentVote, NoteRequired, type Records, type Summary, skipBlocks, summarize, toMarkdown } from "./results";

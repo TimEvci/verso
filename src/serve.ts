@@ -5,6 +5,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { parse as parseYaml } from "yaml";
 import { findCommand, type Manifest, parseManifest } from "./manifest";
 
@@ -92,10 +93,40 @@ export interface ServeOptions {
   manifestFile: string;
   port: number;
   resultsDir: string;
+  bundleFile?: string;
 }
 
-export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  return header
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  const value = Array.isArray(header) ? header.join(",") : (header ?? "");
+  return /\bgzip\b/i.test(value);
+}
+
+export function createVersoServer({
+  manifestFile,
+  resultsDir,
+  bundleFile = path.join(ROOT, "dist", "verso.js"),
+}: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
+  let cachedBundle: { mtimeMs: number; size: number; ino: number; raw: Buffer; gzip: Buffer; etag: string } | undefined;
+  const readBundle = () => {
+    const { mtimeMs, size, ino } = statSync(bundleFile);
+    if (cachedBundle && cachedBundle.mtimeMs === mtimeMs && cachedBundle.size === size && cachedBundle.ino === ino) {
+      return cachedBundle;
+    }
+    const raw = readFileSync(bundleFile);
+    const etag = `"${createHash("sha256").update(raw).digest("hex").slice(0, 16)}"`;
+    cachedBundle = { mtimeMs, size, ino, raw, gzip: gzipSync(raw), etag };
+    return cachedBundle;
+  };
   return createServer(async (request: IncomingMessage, response: ServerResponse) => {
     const send = (status: number, payload: unknown, type = "application/json") => {
       response.writeHead(status, { "content-type": type, ...cors });
@@ -123,9 +154,27 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     }
 
     if (request.method === "GET" && url.pathname === "/verso.js") {
-      const file = path.join(ROOT, "dist", "verso.js");
-      if (!existsSync(file)) return send(404, "Run npm run build first", "text/plain");
-      return send(200, readFileSync(file, "utf8"), "text/javascript");
+      if (!existsSync(bundleFile)) return send(404, "Run npm run build first", "text/plain");
+      const bundle = readBundle();
+      const headers: Record<string, string> = {
+        ...cors,
+        vary: "origin, accept-encoding",
+        "cache-control": "no-cache",
+        etag: bundle.etag,
+      };
+      if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
+        response.writeHead(304, headers);
+        response.end();
+        return;
+      }
+      const gzip = acceptsGzip(request.headers["accept-encoding"]);
+      const payload = gzip ? bundle.gzip : bundle.raw;
+      headers["content-type"] = "text/javascript";
+      headers["content-length"] = String(payload.length);
+      if (gzip) headers["content-encoding"] = "gzip";
+      response.writeHead(200, headers);
+      response.end(payload);
+      return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {
       const { cwd: _cwd, ...rest } = manifest;
