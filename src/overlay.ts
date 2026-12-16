@@ -1,8 +1,17 @@
 import "@ui-sdk/web/drawer";
-import uiCss from "../node_modules/@ui-sdk/web/browser/web.css";
+import uiCss from "./drawer.css";
 import { type KeyAction, keyAction, SHORTCUTS } from "./keys";
 import { type Item, type Manifest, REPO_RE, type Vote } from "./manifest";
-import { castVote, currentVote, NoteRequired, type Records, type Summary, skipBlocks, summarize, toMarkdown } from "./results";
+import {
+  castVote,
+  currentVote,
+  NoteRequired,
+  type Records,
+  type Summary,
+  skipBlocks,
+  summarize,
+  toMarkdown,
+} from "./results";
 import { overlayCss } from "./styles";
 
 export const ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
@@ -55,6 +64,32 @@ interface EvidenceEntry {
   groups: { [key: string]: string };
 }
 
+type FocusTarget =
+  | { kind: "note"; start: number | null; end: number | null; direction: "forward" | "backward" | "none" | null }
+  | { kind: "row"; index: string }
+  | { kind: "detail" }
+  | { kind: "help" }
+  | { kind: "do"; value: string; occurrence: number }
+  | { kind: "fallback" };
+
+type ViewMode = "help" | "detail" | "list";
+
+const escapeAttr = (value: string) => value.replace(/["\\]/g, "\\$&");
+
+function entriesEqual(a: EvidenceEntry[], b: EvidenceEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].text !== b[i].text) return false;
+    const aKeys = Object.keys(a[i].groups);
+    const bKeys = Object.keys(b[i].groups);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (a[i].groups[key] !== b[i].groups[key]) return false;
+    }
+  }
+  return true;
+}
+
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 export function safeNavUrl(
@@ -84,7 +119,9 @@ export function fill(template: string, vars: Vars): string {
     if (value === undefined) return `<mark>${whole}</mark>`;
     const safe = escapeHtml(value);
     const navUrl = value.startsWith("/") ? safeNavUrl(value) : null;
-    return navUrl ? `<a href="${escapeHtml(navUrl)}" data-nav>${safe}</a>` : `<code>${safe.replace(/\n/g, "<br>")}</code>`;
+    return navUrl
+      ? `<a href="${escapeHtml(navUrl)}" data-nav>${safe}</a>`
+      : `<code>${safe.replace(/\n/g, "<br>")}</code>`;
   });
 }
 
@@ -94,12 +131,19 @@ const ICONS = {
   fail: '<svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="6.5" fill="currentColor"/><path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="var(--on-status)" stroke-width="1.6" stroke-linecap="round"/></svg>',
   skip: '<svg viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4.5 7h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   back: '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M8.5 3.5L5 7l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  close: '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-  external: '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M5.5 3H3v8h8V8.5M8 3h3v3M11 3L6.5 7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  close:
+    '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  external:
+    '<svg viewBox="0 0 14 14" aria-hidden="true"><path d="M5.5 3H3v8h8V8.5M8 3h3v3M11 3L6.5 7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   mark: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="1.75" width="12.5" height="12.5" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5 8.2l2 2 4-4.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 };
 
-const VOTE_LABEL: { [vote in Vote | "open"]: string } = { pass: "Passed", fail: "Failed", skip: "Skipped", open: "Open" };
+const VOTE_LABEL: { [vote in Vote | "open"]: string } = {
+  pass: "Passed",
+  fail: "Failed",
+  skip: "Skipped",
+  open: "Open",
+};
 
 const kbd = (keys: string) => `<kbd>${escapeHtml(keys)}</kbd>`;
 
@@ -145,6 +189,9 @@ export class VersoOverlay extends HTMLElement {
   private saved!: Saved;
   private prefs: Prefs = loadPrefs();
   private evidence: { [key: string]: EvidenceEntry[] } = {};
+  private cursors: { [key: string]: number } = {};
+  private evidenceGen = 0;
+  private refreshingGen = -1;
   private drafts: { [itemId: string]: string } = {};
   private busy = "";
   private output = "";
@@ -152,6 +199,8 @@ export class VersoOverlay extends HTMLElement {
   private help = false;
   private popped = "";
   private poll?: ReturnType<typeof setInterval>;
+  private focusFrame = 0;
+  private lastView?: { itemId: string; mode: ViewMode };
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
 
@@ -190,6 +239,10 @@ export class VersoOverlay extends HTMLElement {
 
   disconnectedCallback() {
     clearInterval(this.poll);
+    if (this.focusFrame) {
+      cancelAnimationFrame(this.focusFrame);
+      this.focusFrame = 0;
+    }
     document.removeEventListener("keydown", this.onKey, true);
   }
 
@@ -212,18 +265,85 @@ export class VersoOverlay extends HTMLElement {
     return Boolean(this.drawer?.open);
   }
 
+  private schedulePanelFocus() {
+    if (this.focusFrame) cancelAnimationFrame(this.focusFrame);
+    this.focusFrame = requestAnimationFrame(() => {
+      this.focusFrame = 0;
+      if (this.isOpen) this.focusCurrentRow();
+    });
+  }
+
   private setOpen(open: boolean) {
     const drawer = this.drawer;
     if (!drawer) return;
     drawer.open = open;
     this.saved.folded = !open;
     this.persist();
-    if (open) requestAnimationFrame(() => this.focusCurrentRow());
+    if (open) this.schedulePanelFocus();
   }
 
   private focusCurrentRow() {
-    const target = this.saved.detail ? "[data-detail]" : `[data-row="${this.saved.current}"]`;
+    const target = this.help
+      ? "[data-help]"
+      : this.saved.detail
+        ? "[data-detail]"
+        : `[data-row="${this.saved.current}"]`;
     this.root.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
+  }
+
+  private captureFocus(panel: HTMLElement): FocusTarget | undefined {
+    const active = this.root.activeElement;
+    if (!active || !panel.contains(active)) return undefined;
+    if (active instanceof HTMLTextAreaElement && active.matches("[data-note]")) {
+      return {
+        kind: "note",
+        start: active.selectionStart,
+        end: active.selectionEnd,
+        direction: active.selectionDirection,
+      };
+    }
+    const row = active.getAttribute("data-row");
+    if (row !== null) return { kind: "row", index: row };
+    if (active.hasAttribute("data-detail")) return { kind: "detail" };
+    if (active.hasAttribute("data-help")) return { kind: "help" };
+    const action = active.getAttribute("data-do");
+    if (action !== null) {
+      const matches = Array.from(panel.querySelectorAll(`[data-do="${escapeAttr(action)}"]`));
+      return { kind: "do", value: action, occurrence: Math.max(0, matches.indexOf(active)) };
+    }
+    return { kind: "fallback" };
+  }
+
+  private restoreFocus(panel: HTMLElement, target: FocusTarget | undefined) {
+    if (!target) return;
+    if (target.kind === "note") {
+      const note = panel.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+      if (note && !note.disabled) {
+        note.focus({ preventScroll: true });
+        if (target.start !== null && target.end !== null) {
+          try {
+            note.setSelectionRange(target.start, target.end, target.direction ?? undefined);
+          } catch {}
+        }
+        return;
+      }
+      this.focusCurrentRow();
+      return;
+    }
+    let match: HTMLElement | null = null;
+    if (target.kind === "row") match = panel.querySelector<HTMLElement>(`[data-row="${escapeAttr(target.index)}"]`);
+    else if (target.kind === "detail") match = panel.querySelector<HTMLElement>("[data-detail]");
+    else if (target.kind === "help") match = panel.querySelector<HTMLElement>("[data-help]");
+    else if (target.kind === "do") {
+      const matches = panel.querySelectorAll<HTMLElement>(`[data-do="${escapeAttr(target.value)}"]`);
+      match = matches[target.occurrence] ?? matches[0] ?? null;
+    }
+    const disabled = Boolean(match && "disabled" in match && (match as HTMLButtonElement).disabled);
+    if (match && !disabled) {
+      match.focus({ preventScroll: true });
+      if (this.root.activeElement === match) return;
+    }
+    this.focusCurrentRow();
   }
 
   private showDetail(detail: boolean) {
@@ -238,7 +358,19 @@ export class VersoOverlay extends HTMLElement {
     const path = event.composedPath();
     const inOverlay = path.includes(this);
     const inNote = path.some((node) => node instanceof HTMLTextAreaElement && node.matches("[data-note]"));
-    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote, singleKeyShortcuts: this.prefs.singleKeyShortcuts });
+    const onControl = path.some(
+      (node) => node instanceof HTMLElement && node.matches("button:not([data-row]), a[href]"),
+    );
+    const inList = !this.saved.detail && !this.help;
+    const action = keyAction(event, {
+      open: this.isOpen,
+      inOverlay,
+      inNote,
+      inList,
+      onControl,
+      inHelp: this.help,
+      singleKeyShortcuts: this.prefs.singleKeyShortcuts,
+    });
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -254,7 +386,8 @@ export class VersoOverlay extends HTMLElement {
       case "close":
         if (this.help) {
           this.help = false;
-          return this.render();
+          this.render();
+          return this.focusCurrentRow();
         }
         if (this.saved.detail) return this.showDetail(false);
         return this.setOpen(false);
@@ -264,8 +397,7 @@ export class VersoOverlay extends HTMLElement {
         return this.go(Math.max(0, this.saved.current - 1), true);
       case "jump":
         if (action.index > last) return;
-        this.go(action.index, true);
-        return this.showDetail(true);
+        return this.go(action.index, true, true);
       case "details":
         return this.showDetail(true);
       case "vote":
@@ -290,7 +422,8 @@ export class VersoOverlay extends HTMLElement {
         return void this.results("save");
       case "help":
         this.help = !this.help;
-        return this.render();
+        this.render();
+        return this.focusCurrentRow();
     }
   }
 
@@ -299,10 +432,15 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private async markEvidence() {
+    const gen = ++this.evidenceGen;
+    this.cursors = {};
     for (const source of this.item.evidence) {
       const response = await fetch(`${this.server}/evidence/${source}`);
+      if (gen !== this.evidenceGen) return;
       const { offset } = (await response.json()) as { offset: number };
+      if (gen !== this.evidenceGen) return;
       this.saved.offsets[this.offsetKey(source)] = offset;
+      this.cursors[source] = offset;
       this.evidence[source] = [];
     }
     this.persist();
@@ -310,21 +448,46 @@ export class VersoOverlay extends HTMLElement {
 
   private async refreshEvidence() {
     if (!this.manifest || this.item.evidence.length === 0) return;
+    const gen = this.evidenceGen;
+    if (this.refreshingGen === gen) return;
+    this.refreshingGen = gen;
     let changed = false;
-    for (const source of this.item.evidence) {
-      const offset = this.saved.offsets[this.offsetKey(source)];
-      if (offset === undefined) {
-        await this.markEvidence();
-        return;
+    try {
+      for (const source of this.item.evidence) {
+        const savedOffset = this.saved.offsets[this.offsetKey(source)];
+        if (savedOffset === undefined) {
+          await this.markEvidence();
+          return;
+        }
+        const cursor = this.cursors[source] ?? savedOffset;
+        const response = await fetch(`${this.server}/evidence/${source}?offset=${cursor}`);
+        if (gen !== this.evidenceGen) return;
+        const {
+          offset: nextOffset,
+          entries,
+          reset = false,
+        } = (await response.json()) as {
+          offset: number;
+          entries: EvidenceEntry[];
+          reset?: boolean;
+        };
+        if (gen !== this.evidenceGen) return;
+        this.cursors[source] = nextOffset;
+        const previous = this.evidence[source] ?? [];
+        if (reset || nextOffset < cursor) {
+          if (!entriesEqual(previous, entries)) {
+            this.evidence[source] = entries;
+            changed = true;
+          }
+        } else if (entries.length > 0) {
+          this.evidence[source] = [...previous, ...entries];
+          changed = true;
+        }
       }
-      const response = await fetch(`${this.server}/evidence/${source}?offset=${offset}`);
-      const { entries } = (await response.json()) as { entries: EvidenceEntry[] };
-      if (JSON.stringify(entries) !== JSON.stringify(this.evidence[source] ?? [])) {
-        this.evidence[source] = entries;
-        changed = true;
-      }
+      if (changed && gen === this.evidenceGen) this.renderEvidence();
+    } finally {
+      if (this.refreshingGen === gen) this.refreshingGen = -1;
     }
-    if (changed) this.renderEvidence();
   }
 
   private async runCommand(commandId: string, kind: "setup" | "action") {
@@ -335,7 +498,12 @@ export class VersoOverlay extends HTMLElement {
     this.render();
     try {
       const response = await fetch(`${this.server}/run/${this.item.id}/${commandId}`, { method: "POST" });
-      const result = (await response.json()) as { code: number; stdout: string; stderr: string; json?: { vars?: Vars; start?: string } };
+      const result = (await response.json()) as {
+        code: number;
+        stdout: string;
+        stderr: string;
+        json?: { vars?: Vars; start?: string };
+      };
       if (result.code !== 0) {
         this.error = `${commandId} failed:\n${(result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n")}`;
       } else if (kind === "setup" && result.json?.vars) {
@@ -373,11 +541,17 @@ export class VersoOverlay extends HTMLElement {
     }
   }
 
-  private go(index: number, focus = false) {
+  private go(index: number, focus = false, detail?: boolean) {
+    this.evidenceGen++;
     this.saved.current = index;
+    if (detail !== undefined) {
+      this.saved.detail = detail;
+      this.help = false;
+    }
     this.output = "";
     this.error = "";
     this.evidence = {};
+    this.cursors = {};
     this.persist();
     this.render();
     if (focus) this.focusCurrentRow();
@@ -414,10 +588,7 @@ export class VersoOverlay extends HTMLElement {
       return;
     }
     const [action, value = ""] = (target.dataset.do ?? "").split(":");
-    if (action === "go") {
-      this.go(Number(value), true);
-      this.showDetail(true);
-    }
+    if (action === "go") this.go(Number(value), true, true);
     if (action === "back") this.showDetail(false);
     if (action === "vote") this.vote(value as Vote);
     if (action === "setup") void this.runCommand(value, "setup");
@@ -477,8 +648,10 @@ export class VersoOverlay extends HTMLElement {
       </ui-drawer>`;
     const drawer = this.drawer as HTMLElement;
     drawer.addEventListener("openchange", (event) => {
-      this.saved.folded = !(event as CustomEvent<{ value: boolean }>).detail.value;
+      const open = (event as CustomEvent<{ value: boolean }>).detail.value;
+      this.saved.folded = !open;
       this.persist();
+      if (open) this.schedulePanelFocus();
     });
   }
 
@@ -499,23 +672,32 @@ export class VersoOverlay extends HTMLElement {
     const safeVarsStart = vars.start ? safeNavUrl(vars.start) : null;
     const safeStart = start ? safeNavUrl(start) : null;
     const note = this.drafts[item.id] ?? record?.note ?? "";
-    const focusedRow = this.root.activeElement?.getAttribute("data-row");
-    const detailFocused = Boolean(this.root.activeElement?.hasAttribute("data-detail"));
-    const helpButtonFocused = this.root.activeElement?.getAttribute("data-do") === "help";
+    const panel = this.root.querySelector("[data-panel]") as HTMLElement;
+    const mode: ViewMode = this.help ? "help" : this.saved.detail ? "detail" : "list";
+    const sameView = this.lastView?.itemId === item.id && this.lastView?.mode === mode;
+    const detailScroll =
+      sameView && mode === "detail" ? (panel.querySelector<HTMLElement>(".detail")?.scrollTop ?? 0) : 0;
+    const listScroll = sameView && mode === "list" ? (panel.querySelector<HTMLElement>(".list")?.scrollTop ?? 0) : 0;
+    const focusTarget = this.captureFocus(panel);
     const singleKeys = this.prefs.singleKeyShortcuts;
     const singleKbd = (keys: string) => (singleKeys ? ` ${kbd(keys)}` : "");
 
     const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
     const allDone = done === summary.total;
+    const blocked = summary.status === "fail";
     launcher.className = `launcher ${summary.status}${allDone ? " done" : ""}`;
     launcher.title = "Verso checklist (⌥V)";
     launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
-      allDone ? (summary.failed ? ICONS.fail : ICONS.pass) : ICONS.mark
+      allDone ? (blocked ? ICONS.fail : ICONS.pass) : ICONS.mark
     }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span></span><span class="launcher-label">Verso ${kbd("⌥")}${kbd("V")}</span>`;
     launcher.setAttribute("aria-label", `Verso checklist, ${done} of ${summary.total} checked. Alt V.`);
 
     const segments = manifest.items
-      .map((entry) => `<span class="seg ${currentVote(this.saved.records, entry)?.vote ?? "open"}"></span>`)
+      .map((entry) => {
+        const vote = currentVote(this.saved.records, entry)?.vote ?? "open";
+        const blockedSkip = vote === "skip" && skipBlocks(entry);
+        return `<span class="seg ${vote}${blockedSkip ? " blocked" : ""}"></span>`;
+      })
       .join("");
 
     const now = new Date();
@@ -523,12 +705,22 @@ export class VersoOverlay extends HTMLElement {
       .map((entry, index) => {
         const entryRecord = currentVote(this.saved.records, entry);
         const vote = entryRecord?.vote ?? "open";
+        const blockedSkip = vote === "skip" && skipBlocks(entry);
         const selected = index === this.saved.current;
-        const failNote = vote === "fail" && entryRecord?.note ? `<span class="row-note">${escapeHtml(entryRecord.note)}</span>` : "";
+        const rowNoteText =
+          vote === "fail" && entryRecord?.note
+            ? entryRecord.note
+            : blockedSkip
+              ? entryRecord?.note
+                ? `Skip blocks the release · ${entryRecord.note}`
+                : "Skip blocks the release"
+              : "";
+        const rowNote = rowNoteText ? `<span class="row-note">${escapeHtml(rowNoteText)}</span>` : "";
+        const voteLabel = blockedSkip ? "Skipped — blocks release" : VOTE_LABEL[vote];
         return `<li>
-          <button class="row ${vote}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}" aria-label="${escapeHtml(entry.title)}. ${VOTE_LABEL[vote]}.">
-            <span class="status ${vote}">${ICONS[vote]}</span>
-            <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span>${failNote}</span>
+          <button class="row ${vote}${blockedSkip ? " blocked" : ""}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}" aria-label="${escapeHtml(entry.title)}. ${voteLabel}.">
+            <span class="status ${vote}${blockedSkip ? " blocked" : ""}">${ICONS[vote]}</span>
+            <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span>${rowNote}</span>
             ${entryRecord ? `<span class="row-when">${ago(entryRecord.at, now)}</span>` : entry.pr ? `<span class="row-meta">#${entry.pr}</span>` : ""}
             ${singleKeys && index < 9 ? kbd(String(index + 1)) : ""}
           </button>
@@ -537,16 +729,24 @@ export class VersoOverlay extends HTMLElement {
       .join("");
     this.popped = "";
 
+    const itemBlockedSkip = record?.vote === "skip" && skipBlocks(item);
     const verdict = record
-      ? `<div class="verdict ${record.vote}"><span class="status ${record.vote}">${ICONS[record.vote]}</span><span class="verdict-text"><span><strong>${VOTE_LABEL[record.vote]}</strong> · ${ago(record.at, now)}</span>${
-          record.note ? `<span class="verdict-note">${escapeHtml(record.note)}</span>` : ""
-        }</span></div>`
+      ? `<div class="verdict ${record.vote}${itemBlockedSkip ? " blocked" : ""}"><span class="status ${record.vote}${itemBlockedSkip ? " blocked" : ""}">${ICONS[record.vote]}</span><span class="verdict-text"><span><strong>${VOTE_LABEL[record.vote]}</strong> · ${ago(record.at, now)}</span>${
+          itemBlockedSkip ? `<span class="verdict-warn">This skip blocks the release.</span>` : ""
+        }${record.note ? `<span class="verdict-note">${escapeHtml(record.note)}</span>` : ""}</span></div>`
       : "";
 
-    const finished = done === summary.total
-      ? `<div class="finished ${summary.failed ? "fail" : "pass"}">
-          <span class="status ${summary.failed ? "fail" : "pass"}">${summary.failed ? ICONS.fail : ICONS.pass}</span>
-          <span class="finished-text"><strong>${summary.failed ? `Release blocked: ${summary.failed} failed` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
+    const blockedSkipText = summary.blockedSkips
+      ? `${summary.blockedSkips} blocking ${summary.blockedSkips === 1 ? "skip" : "skips"}`
+      : "";
+    const blockReasons = [
+      ...(summary.failed ? [`${summary.failed} failed`] : []),
+      ...(blockedSkipText ? [blockedSkipText] : []),
+    ];
+    const finished = allDone
+      ? `<div class="finished ${blocked ? "fail" : "pass"}">
+          <span class="status ${blocked ? "fail" : "pass"}">${blocked ? ICONS.fail : ICONS.pass}</span>
+          <span class="finished-text"><strong>${blocked ? `Release blocked: ${blockReasons.join(", ")}` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
           <button class="btn primary" data-do="save">Save results${singleKbd("E")}</button>
         </div>`
       : "";
@@ -575,14 +775,17 @@ export class VersoOverlay extends HTMLElement {
 
     const visibleShortcuts = singleKeys ? SHORTCUTS : SHORTCUTS.filter(([, , singleKey]) => !singleKey);
     const helpRows = visibleShortcuts
-      .map(([keys, label]) => `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`)
+      .map(
+        ([keys, label]) =>
+          `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
+      )
       .join("");
 
     const helpHint = singleKeys
       ? `Shortcuts work while focus is in the panel. <span class="keys">${kbd("⌥")}${kbd("V")}</span> works everywhere.`
       : `Single-key shortcuts are off. Arrow keys, ${kbd("↵")}, ${kbd("Esc")}, <span class="keys">${kbd("⌘")}${kbd("↵")}</span>, and <span class="keys">${kbd("⌥")}${kbd("V")}</span> still work.`;
 
-    const helpView = `<section class="help" aria-label="Keyboard shortcuts">
+    const helpView = `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts">
       <div class="help-setting">
         <div class="help-setting-text">
           <span id="verso-single-keys-label" class="help-setting-title">Single-key shortcuts</span>
@@ -597,7 +800,7 @@ export class VersoOverlay extends HTMLElement {
 
     const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
       <footer class="foot list-foot">
-        <span>${singleKeys ? `${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check` : `${kbd("↵")} to open a check`}</span>
+        <span class="foot-hint">${singleKeys ? `${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check` : `${kbd("↵")} to open a check`}</span>
         <span class="foot-actions"><button class="link" data-do="copy">Copy${singleKbd("C")}</button><button class="link" data-do="save">Save${singleKbd("E")}</button></span>
       </footer>
       ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
@@ -633,25 +836,35 @@ export class VersoOverlay extends HTMLElement {
           <button class="vote skip${record?.vote === "skip" ? " chosen" : ""}" data-do="vote:skip" aria-pressed="${record?.vote === "skip"}" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip${singleKbd("S")}</button>
         </div>
         <div class="foot">
-          <span>${skipBlocks(item) ? "A skip here blocks the release" : singleKeys ? `${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list` : `${kbd("Esc")} list`}</span>
+          ${
+            skipBlocks(item)
+              ? `<span class="foot-warn">A skip here blocks the release</span>`
+              : `<span class="foot-hint">${singleKeys ? `${kbd("J")}${kbd("K")} next check · ` : ""}${kbd("Esc")} list</span>`
+          }
           <span class="foot-actions"><button class="link" data-do="copy">Copy${singleKbd("C")}</button><button class="link" data-do="save">Save${singleKbd("E")}</button></span>
         </div>
       </footer>`;
 
-    (this.root.querySelector("[data-panel]") as HTMLElement).innerHTML = `
+    panel.innerHTML = `
       <header class="top">
         <span class="brand">${ICONS.mark}</span>
         <div class="heading">
           <ui-drawer-title class="title">${escapeHtml(manifest.title)}</ui-drawer-title>
-          <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}</ui-drawer-description>
+          <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}${blockedSkipText ? ` · ${blockedSkipText}` : ""}</ui-drawer-description>
         </div>
         <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${singleKeys ? kbd("?") : '<span class="icon-glyph" aria-hidden="true">?</span>'}</button>
         <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
       </header>
       <div class="segments" aria-hidden="true">${segments}</div>
       ${this.help ? helpView : this.saved.detail ? detailView : listView}`;
-    if ((focusedRow !== null && focusedRow !== undefined) || detailFocused) this.focusCurrentRow();
-    else if (helpButtonFocused) this.root.querySelector<HTMLElement>('[data-do="help"]')?.focus({ preventScroll: true });
+    if (sameView) {
+      const detailEl = panel.querySelector<HTMLElement>(".detail");
+      if (detailEl) detailEl.scrollTop = detailScroll;
+      const listEl = panel.querySelector<HTMLElement>(".list");
+      if (listEl) listEl.scrollTop = listScroll;
+    }
+    this.lastView = { itemId: item.id, mode };
+    this.restoreFocus(panel, focusTarget);
   }
 }
 

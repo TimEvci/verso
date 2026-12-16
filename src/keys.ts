@@ -31,6 +31,9 @@ export interface KeyContext {
   inOverlay: boolean;
   inNote: boolean;
   singleKeyShortcuts?: boolean;
+  inHelp?: boolean;
+  inList?: boolean;
+  onControl?: boolean;
 }
 
 export const SHORTCUTS: [keys: string[], label: string, singleKey?: boolean][] = [
@@ -84,6 +87,12 @@ export function keyAction(input: KeyInput, context: KeyContext): KeyAction | und
     return undefined;
   }
   if (!context.inOverlay || command || input.altKey) return undefined;
+  if (context.inHelp) {
+    if (input.key === "?" && context.singleKeyShortcuts !== false) return { type: "help" };
+    if (input.key === "Escape") return { type: "close" };
+    return undefined;
+  }
+  if (input.key === "Enter") return context.inList && !context.onControl ? { type: "details" } : undefined;
   const lowered = input.key.toLowerCase();
   if (SPECIAL_KEYS[lowered]) return SPECIAL_KEYS[lowered];
   if (context.singleKeyShortcuts === false) return undefined;
