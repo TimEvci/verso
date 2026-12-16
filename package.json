@@ -8,6 +8,7 @@
     "@ui-sdk/web": "^0.1.0-beta.25"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
@@ -17,11 +18,14 @@
     "yaml": "^2.9.1"
   },
   "scripts": {
-    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --loader:.css=text --minify --outfile=dist/verso.js",
+    "build": "node scripts/build.mjs",
     "typecheck": "tsc",
+    "lint": "biome check .",
+    "format": "biome check --write .",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm test && pnpm build && python3 .agents/verify-skills.py",
-    "serve": "tsx src/serve.ts"
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build && python3 .agents/verify-skills.py",
+    "serve": "tsx src/serve.ts",
+    "prepare": "git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git config core.hooksPath .githooks || true"
   },
   "packageManager": "pnpm@10.22.0",
   "pnpm": {
