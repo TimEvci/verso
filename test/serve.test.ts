@@ -539,6 +539,6 @@ describe("manifest and bundle caching", () => {
     expect(mark).toEqual({ offset: 0, entries: [] });
 
     const poll = await (await fetch(`${cacheBase}/evidence/missing?offset=0`)).json();
-    expect(poll).toEqual({ offset: 0, entries: [] });
+    expect(poll).toEqual({ offset: 0, entries: [], reset: true });
   });
 });
