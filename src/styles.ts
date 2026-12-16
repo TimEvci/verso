@@ -170,13 +170,14 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .verdict { --tone: var(--pass); }
 .verdict.fail, .finished.fail { --tone: var(--fail); }
 .verdict.skip { --tone: var(--skip); }
-.finished { --tone: var(--pass); align-items: center; margin: 2px 12px 6px; padding: 10px 10px 10px 12px; }
+.finished { --tone: var(--pass); align-items: center; flex-wrap: wrap; margin: 2px 12px 6px; padding: 10px 10px 10px 12px; }
 .verdict .status, .finished .status { padding-top: 1px; }
 .verdict strong, .finished strong { color: var(--text); font-weight: 600; }
 .verdict-text { display: grid; gap: 2px; }
 .verdict-note { color: var(--text); }
-.finished-text { flex: 1; display: grid; gap: 1px; }
+.finished-text { flex: 1; min-width: 140px; display: grid; gap: 1px; }
 .finished-text span { color: var(--text-3); font-size: 11.5px; }
+.finished-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 @media (prefers-reduced-motion: reduce) { .row.pop .status { animation: none; } .launcher, .launcher-label, .ring { transition: none; } }
 .row-meta { color: var(--text-3); font: 11.5px var(--mono); }
 .status { display: grid; place-items: center; color: var(--text-3); }
@@ -283,7 +284,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
   .btn, .vote, .icon { min-height: 44px; }
   .icon { width: 44px; }
   .note textarea { min-height: 44px; font-size: 16px; }
-  .foot > span:first-child { visibility: hidden; }
+  .foot-hint { visibility: hidden; }
 }
 
 .launcher-count, .sub, .row-when, .count, .back { font-variant-numeric: tabular-nums; }

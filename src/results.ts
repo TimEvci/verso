@@ -20,6 +20,9 @@ export function castVote(records: Records, item: Item, vote: Vote, note: string 
   if (vote === "fail" && !trimmed) {
     throw new NoteRequired("A failed check needs a note that says what is wrong.");
   }
+  if (vote === "skip" && skipBlocks(item) && !trimmed) {
+    throw new NoteRequired("Skipping this check blocks the release and needs a note.");
+  }
   return {
     ...records,
     [item.id]: { vote, hash: item.hash, note: trimmed || undefined, at: now.toISOString() },
@@ -40,6 +43,7 @@ export interface Summary {
   passed: number;
   failed: number;
   skipped: number;
+  blockedSkips: number;
   open: number;
   total: number;
   text: string;
@@ -49,8 +53,8 @@ export function summarize(manifest: Manifest, records: Records): Summary {
   let passed = 0;
   let failed = 0;
   let skipped = 0;
+  let blockedSkips = 0;
   let open = 0;
-  let blockedSkip = false;
   for (const item of manifest.items) {
     const record = currentVote(records, item);
     if (!record) open += 1;
@@ -58,16 +62,17 @@ export function summarize(manifest: Manifest, records: Records): Summary {
     else if (record.vote === "fail") failed += 1;
     else {
       skipped += 1;
-      if (skipBlocks(item)) blockedSkip = true;
+      if (skipBlocks(item)) blockedSkips += 1;
     }
   }
   const total = manifest.items.length;
-  const status: Status = failed > 0 || blockedSkip ? "fail" : open > 0 ? "pending" : "pass";
+  const status: Status = failed > 0 || blockedSkips > 0 ? "fail" : open > 0 ? "pending" : "pass";
   return {
     status,
     passed,
     failed,
     skipped,
+    blockedSkips,
     open,
     total,
     text: `verso: ${passed}/${total} passed, ${failed} failed, ${skipped} skipped`,

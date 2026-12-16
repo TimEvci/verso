@@ -101,6 +101,7 @@ export class VersoOverlay extends HTMLElement {
   private busy = "";
   private output = "";
   private error = "";
+  private pendingNoteVote: "fail" | "skip" = "fail";
   private help = false;
   private popped = "";
   private poll?: ReturnType<typeof setInterval>;
@@ -180,6 +181,7 @@ export class VersoOverlay extends HTMLElement {
   private showDetail(detail: boolean) {
     this.saved.detail = detail;
     this.help = false;
+    if (!detail) this.pendingNoteVote = "fail";
     this.persist();
     this.render();
     this.focusCurrentRow();
@@ -222,7 +224,7 @@ export class VersoOverlay extends HTMLElement {
       case "vote":
         return this.vote(action.vote);
       case "submitNote":
-        return this.vote("fail");
+        return this.vote(this.pendingNoteVote);
       case "leaveNote":
         return this.focusCurrentRow();
       case "setup":
@@ -312,22 +314,40 @@ export class VersoOverlay extends HTMLElement {
       this.popped = item.id;
       delete this.drafts[item.id];
       this.error = "";
+      this.pendingNoteVote = "fail";
       this.persist();
       if (this.saved.current < manifest.items.length - 1) this.go(this.saved.current + 1, true);
       else this.render();
     } catch (error) {
       if (!(error instanceof NoteRequired)) throw error;
-      this.error = "Say what is wrong, then press ⌘↵ or Fail.";
+      this.pendingNoteVote = vote === "skip" ? "skip" : "fail";
+      this.error =
+        vote === "skip"
+          ? "Skipping this check blocks the release. Add a note, then press ⌘↵ or Skip."
+          : "Say what is wrong, then press ⌘↵ or Fail.";
       this.saved.detail = true;
       this.render();
       this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.focus({ preventScroll: true });
     }
   }
 
+  private reviewBlockers() {
+    const manifest = this.manifest;
+    if (!manifest) return;
+    const index = manifest.items.findIndex((entry) => {
+      const entryRecord = currentVote(this.saved.records, entry);
+      return entryRecord?.vote === "fail" || (entryRecord?.vote === "skip" && skipBlocks(entry));
+    });
+    if (index === -1) return;
+    this.go(index, true);
+    this.showDetail(true);
+  }
+
   private go(index: number, focus = false) {
     this.saved.current = index;
     this.output = "";
     this.error = "";
+    this.pendingNoteVote = "fail";
     this.evidence = {};
     this.persist();
     this.render();
@@ -367,6 +387,7 @@ export class VersoOverlay extends HTMLElement {
       this.go(Number(value), true);
       this.showDetail(true);
     }
+    if (action === "review-blockers") this.reviewBlockers();
     if (action === "back") this.showDetail(false);
     if (action === "vote") this.vote(value as Vote);
     if (action === "setup") void this.runCommand(value, "setup");
@@ -442,15 +463,20 @@ export class VersoOverlay extends HTMLElement {
 
     const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
     const allDone = done === summary.total;
+    const blocked = summary.status === "fail";
     launcher.className = `launcher ${summary.status}${allDone ? " done" : ""}`;
     launcher.title = "Verso checklist (⌥V)";
     launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
-      allDone ? (summary.failed ? ICONS.fail : ICONS.pass) : ICONS.mark
+      allDone ? (blocked ? ICONS.fail : ICONS.pass) : ICONS.mark
     }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span></span><span class="launcher-label">Verso ${kbd("⌥")}${kbd("V")}</span>`;
     launcher.setAttribute("aria-label", `Verso checklist, ${done} of ${summary.total} checked. Alt V.`);
 
     const segments = manifest.items
-      .map((entry) => `<span class="seg ${currentVote(this.saved.records, entry)?.vote ?? "open"}"></span>`)
+      .map((entry) => {
+        const entryRecord = currentVote(this.saved.records, entry);
+        const visual = entryRecord?.vote === "skip" && skipBlocks(entry) ? "fail" : (entryRecord?.vote ?? "open");
+        return `<span class="seg ${visual}"></span>`;
+      })
       .join("");
 
     const now = new Date();
@@ -458,11 +484,21 @@ export class VersoOverlay extends HTMLElement {
       .map((entry, index) => {
         const entryRecord = currentVote(this.saved.records, entry);
         const vote = entryRecord?.vote ?? "open";
+        const blockingSkip = vote === "skip" && skipBlocks(entry);
+        const visual = blockingSkip ? "fail" : vote;
         const selected = index === this.saved.current;
-        const failNote = vote === "fail" && entryRecord?.note ? `<span class="row-note">${escapeHtml(entryRecord.note)}</span>` : "";
+        const rowNoteText =
+          vote === "fail" && entryRecord?.note
+            ? entryRecord.note
+            : blockingSkip
+              ? entryRecord?.note
+                ? `Blocks release · ${entryRecord.note}`
+                : "Blocks release"
+              : "";
+        const failNote = rowNoteText ? `<span class="row-note">${escapeHtml(rowNoteText)}</span>` : "";
         return `<li>
-          <button class="row ${vote}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}" aria-label="${escapeHtml(entry.title)}. ${VOTE_LABEL[vote]}.">
-            <span class="status ${vote}">${ICONS[vote]}</span>
+          <button class="row ${visual}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}" aria-label="${escapeHtml(entry.title)}. ${blockingSkip ? "Skipped, blocks release" : VOTE_LABEL[vote]}.">
+            <span class="status ${visual}">${ICONS[visual]}</span>
             <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span>${failNote}</span>
             ${entryRecord ? `<span class="row-when">${ago(entryRecord.at, now)}</span>` : entry.pr ? `<span class="row-meta">#${entry.pr}</span>` : ""}
             ${index < 9 ? kbd(String(index + 1)) : ""}
@@ -472,17 +508,27 @@ export class VersoOverlay extends HTMLElement {
       .join("");
     this.popped = "";
 
-    const verdict = record
-      ? `<div class="verdict ${record.vote}"><span class="status ${record.vote}">${ICONS[record.vote]}</span><span class="verdict-text"><span><strong>${VOTE_LABEL[record.vote]}</strong> · ${ago(record.at, now)}</span>${
-          record.note ? `<span class="verdict-note">${escapeHtml(record.note)}</span>` : ""
-        }</span></div>`
-      : "";
+    const recordBlockingSkip = record?.vote === "skip" && skipBlocks(item);
+    const verdictVisual = recordBlockingSkip ? "fail" : record?.vote;
+    const verdict =
+      record && verdictVisual
+        ? `<div class="verdict ${verdictVisual}"><span class="status ${verdictVisual}">${ICONS[verdictVisual]}</span><span class="verdict-text"><span><strong>${recordBlockingSkip ? "Skipped · blocks release" : VOTE_LABEL[record.vote]}</strong> · ${ago(record.at, now)}</span>${
+            record.note ? `<span class="verdict-note">${escapeHtml(record.note)}</span>` : ""
+          }</span></div>`
+        : "";
 
-    const finished = done === summary.total
-      ? `<div class="finished ${summary.failed ? "fail" : "pass"}">
-          <span class="status ${summary.failed ? "fail" : "pass"}">${summary.failed ? ICONS.fail : ICONS.pass}</span>
-          <span class="finished-text"><strong>${summary.failed ? `Release blocked: ${summary.failed} failed` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
-          <button class="btn primary" data-do="save">Save results ${kbd("E")}</button>
+    const blockedReasons: string[] = [];
+    if (summary.failed) blockedReasons.push(`${summary.failed} failed`);
+    if (summary.blockedSkips) {
+      blockedReasons.push(`${summary.blockedSkips} blocking ${summary.blockedSkips === 1 ? "skip" : "skips"}`);
+    }
+    const finished = allDone
+      ? `<div class="finished ${blocked ? "fail" : "pass"}">
+          <span class="status ${blocked ? "fail" : "pass"}">${blocked ? ICONS.fail : ICONS.pass}</span>
+          <span class="finished-text"><strong>${blocked ? `Release blocked: ${blockedReasons.join(", ")}` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
+          <span class="finished-actions">${
+            blocked ? '<button class="btn primary" data-do="review-blockers">Review blockers</button>' : ""
+          }<button class="btn${blocked ? "" : " primary"}" data-do="save">Save results ${kbd("E")}</button></span>
         </div>`
       : "";
 
@@ -516,10 +562,17 @@ export class VersoOverlay extends HTMLElement {
 
     const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
       <footer class="foot list-foot">
-        <span>${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check</span>
+        <span class="foot-hint">${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check</span>
         <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
       </footer>
       ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
+
+    const notePlaceholder =
+      record?.vote === "fail" || recordBlockingSkip
+        ? ""
+        : skipBlocks(item)
+          ? "Note, needed to fail or skip"
+          : "Note, needed to fail";
 
     const detailView = `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
         <div class="meta">
@@ -545,14 +598,14 @@ export class VersoOverlay extends HTMLElement {
       </section>
       <footer class="dock">
         ${this.error ? `<p class="error" role="alert">${escapeHtml(this.error)}</p>` : ""}
-        <label class="note"><span class="sr">Note</span><textarea data-note rows="1" placeholder="${record?.vote === "fail" ? "" : "Note, needed to fail"}">${escapeHtml(note)}</textarea></label>
+        <label class="note"><span class="sr">Note</span><textarea data-note rows="1" placeholder="${notePlaceholder}">${escapeHtml(note)}</textarea></label>
         <div class="votes" role="group" aria-label="Verdict">
           <button class="vote pass${record?.vote === "pass" ? " chosen" : ""}" data-do="vote:pass" aria-pressed="${record?.vote === "pass"}">${ICONS.pass}Pass ${kbd("P")}</button>
           <button class="vote fail${record?.vote === "fail" ? " chosen" : ""}" data-do="vote:fail" aria-pressed="${record?.vote === "fail"}">${ICONS.fail}Fail ${kbd("F")}</button>
           <button class="vote skip${record?.vote === "skip" ? " chosen" : ""}" data-do="vote:skip" aria-pressed="${record?.vote === "skip"}" ${skipBlocks(item) ? 'title="A skip here blocks the release"' : ""}>${ICONS.skip}Skip ${kbd("S")}</button>
         </div>
         <div class="foot">
-          <span>${skipBlocks(item) ? "A skip here blocks the release" : `${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list`}</span>
+          ${skipBlocks(item) ? '<span class="foot-warn">A skip here blocks the release</span>' : `<span class="foot-hint">${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list</span>`}
           <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
         </div>
       </footer>`;
@@ -562,7 +615,7 @@ export class VersoOverlay extends HTMLElement {
         <span class="brand">${ICONS.mark}</span>
         <div class="heading">
           <ui-drawer-title class="title">${escapeHtml(manifest.title)}</ui-drawer-title>
-          <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}</ui-drawer-description>
+          <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}${summary.blockedSkips ? ` · ${summary.blockedSkips} blocking ${summary.blockedSkips === 1 ? "skip" : "skips"}` : ""}</ui-drawer-description>
         </div>
         <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${kbd("?")}</button>
         <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>

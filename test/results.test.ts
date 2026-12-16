@@ -27,19 +27,32 @@ describe("votes", () => {
   it("passes when every item passed or a plain item was skipped", () => {
     let records = castVote({}, money, "pass", undefined, now);
     records = castVote(records, plain, "skip", undefined, now);
-    expect(summarize(manifest, records)).toMatchObject({ status: "pass", text: "verso: 1/2 passed, 0 failed, 1 skipped" });
+    expect(summarize(manifest, records)).toMatchObject({
+      status: "pass",
+      blockedSkips: 0,
+      text: "verso: 1/2 passed, 0 failed, 1 skipped",
+    });
   });
 
   it("fails on any failed item", () => {
     let records = castVote({}, money, "pass", undefined, now);
     records = castVote(records, plain, "fail", "nothing happened", now);
-    expect(summarize(manifest, records).status).toBe("fail");
+    expect(summarize(manifest, records)).toMatchObject({ status: "fail", failed: 1, blockedSkips: 0 });
+  });
+
+  it("skipping a money or auth item requires a note", () => {
+    const auth = { ...plain, id: "auth.login", tags: ["auth"] };
+    expect(() => castVote({}, money, "skip", undefined, now)).toThrow(NoteRequired);
+    expect(() => castVote({}, money, "skip", "   ", now)).toThrow(NoteRequired);
+    expect(() => castVote({}, auth, "skip", "", now)).toThrow(NoteRequired);
+    expect(castVote({}, money, "skip", " sandbox down ", now)[money.id]?.note).toBe("sandbox down");
+    expect(castVote({}, auth, "skip", "SSO maintenance", now)[auth.id]?.note).toBe("SSO maintenance");
   });
 
   it("a skipped money item blocks the release", () => {
-    let records = castVote({}, money, "skip", undefined, now);
+    let records = castVote({}, money, "skip", "sandbox down", now);
     records = castVote(records, plain, "pass", undefined, now);
-    expect(summarize(manifest, records).status).toBe("fail");
+    expect(summarize(manifest, records)).toMatchObject({ status: "fail", failed: 0, skipped: 1, blockedSkips: 1 });
     expect(toMarkdown(manifest, records)).toContain("A skip on a money item blocks the release.");
   });
 
