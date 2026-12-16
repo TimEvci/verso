@@ -36,6 +36,13 @@ describe("parseManifest", () => {
     ["a backslash protocol-relative start URL", (m: any) => (m.items[1].start = "/\\evil.example/phish"), /start/],
     ["a cross-origin start URL", (m: any) => (m.items[1].start = "https://evil.example/orders"), /start/],
     ["a relative start path without leading slash", (m: any) => (m.items[1].start = "orders/42"), /start/],
+    ["a parent traversal manifest id", (m: any) => (m.id = "../escaped-canary"), /single-segment identifier/],
+    ["a manifest id with a forward slash", (m: any) => (m.id = "a/b"), /single-segment identifier/],
+    ["a manifest id with a backslash", (m: any) => (m.id = "a\\b"), /single-segment identifier/],
+    ["a manifest id with a leading dot", (m: any) => (m.id = ".hidden"), /single-segment identifier/],
+    ["a manifest id containing ..", (m: any) => (m.id = "app..v1"), /single-segment identifier/],
+    ["a manifest id with whitespace", (m: any) => (m.id = "app v1"), /single-segment identifier/],
+    ["a manifest id with a null byte", (m: any) => (m.id = "app\0v1"), /single-segment identifier/],
   ])("refuses %s", (_name, change, message) => {
     const broken = structuredClone(raw);
     change(broken);
@@ -51,6 +58,12 @@ describe("parseManifest", () => {
     const withOrigin = structuredClone(raw);
     (withOrigin.items[1] as any).start = "http://127.0.0.1:3000/orders/42";
     expect(parseManifest(withOrigin, hash).items[1]?.start).toBe("http://127.0.0.1:3000/orders/42");
+  });
+
+  it.each(["app-v1", "example-v1", "release_2.0"])("accepts valid manifest id %s", (id) => {
+    const valid = structuredClone(raw);
+    valid.id = id;
+    expect(parseManifest(valid, hash).id).toBe(id);
   });
 
   it("finds only commands the manifest declares", () => {
