@@ -24,11 +24,33 @@ describe("parseManifest", () => {
     ["an item with no steps", (m: any) => (m.items[1].steps = []), /steps/],
     ["a bad regular expression", (m: any) => (m.evidence.emails.match = "("), /regular expression/],
     ["another version", (m: any) => (m.version = 2), /version/],
+    ["a repo with quotes", (m: any) => (m.repo = 'Owner/app" onclick="alert(1)'), /owner\/repo/],
+    ["a repo without a slash", (m: any) => (m.repo = "OwnerOnly"), /owner\/repo/],
+    ["a repo with extra path segments", (m: any) => (m.repo = "Owner/app/extra"), /owner\/repo/],
+    ["a setup id with quotes", (m: any) => (m.items[0].setup.id = 'setup" onclick="alert(1)'), /letters, digits, hyphens, or underscores/],
+    ["an action id with quotes", (m: any) => (m.items[0].actions[0].id = 'resend" autofocus onfocus="alert(1)'), /letters, digits, hyphens, or underscores/],
+    ["a javascript: start URL", (m: any) => (m.items[1].start = "javascript:alert(1)"), /start/],
+    ["a mixed-case padded javascript: start URL", (m: any) => (m.items[1].start = "   JaVaScRiPt:alert(1) "), /start/],
+    ["a data: start URL", (m: any) => (m.items[1].start = "data:text/html,<script>alert(1)</script>"), /start/],
+    ["a protocol-relative start URL", (m: any) => (m.items[1].start = "//evil.example/phish"), /start/],
+    ["a backslash protocol-relative start URL", (m: any) => (m.items[1].start = "/\\evil.example/phish"), /start/],
+    ["a cross-origin start URL", (m: any) => (m.items[1].start = "https://evil.example/orders"), /start/],
+    ["a relative start path without leading slash", (m: any) => (m.items[1].start = "orders/42"), /start/],
   ])("refuses %s", (_name, change, message) => {
     const broken = structuredClone(raw);
     change(broken);
     expect(() => parseManifest(broken, hash)).toThrow(ManifestError);
     expect(() => parseManifest(broken, hash)).toThrow(message);
+  });
+
+  it("accepts safe relative and same-origin start URLs", () => {
+    const withRelative = structuredClone(raw);
+    (withRelative.items[1] as any).start = "/orders?status=refunded";
+    expect(parseManifest(withRelative, hash).items[1]?.start).toBe("/orders?status=refunded");
+
+    const withOrigin = structuredClone(raw);
+    (withOrigin.items[1] as any).start = "http://127.0.0.1:3000/orders/42";
+    expect(parseManifest(withOrigin, hash).items[1]?.start).toBe("http://127.0.0.1:3000/orders/42");
   });
 
   it("finds only commands the manifest declares", () => {

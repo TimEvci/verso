@@ -54,16 +54,52 @@ function optionalText(source: Record<string, unknown>, key: string, where: strin
   return source[key] === undefined ? undefined : text(source, key, where);
 }
 
+export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+export const COMMAND_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+function validateStart(start: string, appOrigin: string, where: string): string {
+  const trimmed = start.trim();
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+      throw new ManifestError(`${where}: "start" must be a relative path or an ${appOrigin} URL`);
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed, appOrigin);
+    } catch {
+      throw new ManifestError(`${where}: "start" is not a valid URL`);
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== appOrigin) {
+      throw new ManifestError(`${where}: "start" must stay on ${appOrigin}`);
+    }
+    return trimmed;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ManifestError(`${where}: "start" must start with "/" or be an http/https URL for ${appOrigin}`);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== appOrigin) {
+    throw new ManifestError(`${where}: "start" must be an http/https URL matching ${appOrigin}`);
+  }
+  return trimmed;
+}
+
 function command(value: unknown, where: string): Command {
   if (!isObject(value)) throw new ManifestError(`${where} must be an object`);
+  const id = optionalText(value, "id", where) ?? "setup";
+  if (!COMMAND_ID_RE.test(id)) {
+    throw new ManifestError(`${where}: id "${id}" must contain only letters, digits, hyphens, or underscores`);
+  }
   return {
-    id: optionalText(value, "id", where) ?? "setup",
+    id,
     label: text(value, "label", where),
     run: text(value, "run", where),
   };
 }
 
-function item(value: unknown, index: number, evidence: Record<string, Evidence>): Omit<Item, "hash"> {
+function item(value: unknown, index: number, evidence: Record<string, Evidence>, appOrigin: string): Omit<Item, "hash"> {
   const where = `items[${index}]`;
   if (!isObject(value)) throw new ManifestError(`${where} must be an object`);
   const id = text(value, "id", where);
@@ -85,12 +121,14 @@ function item(value: unknown, index: number, evidence: Record<string, Evidence>)
   }
   const actions = value.actions ?? [];
   if (!Array.isArray(actions)) throw new ManifestError(`${where}: "actions" must be a list`);
+  const rawStart = optionalText(value, "start", where);
+  const start = rawStart === undefined ? undefined : validateStart(rawStart, appOrigin, where);
   return {
     id,
     title: text(value, "title", where),
     pr,
     tags: Array.isArray(value.tags) ? value.tags.map(String) : [],
-    start: optionalText(value, "start", where),
+    start,
     setup: value.setup === undefined ? undefined : command(value.setup, `${where}.setup`),
     steps,
     expect: text(value, "expect", where),
@@ -102,6 +140,22 @@ function item(value: unknown, index: number, evidence: Record<string, Evidence>)
 export function parseManifest(value: unknown, hash: (input: string) => string): Manifest {
   if (!isObject(value)) throw new ManifestError("manifest must be an object");
   if (value.version !== 1) throw new ManifestError('manifest: "version" must be 1');
+  const app = text(value, "app", "manifest");
+  let appOrigin: string;
+  try {
+    const parsedApp = new URL(app);
+    if (parsedApp.protocol !== "http:" && parsedApp.protocol !== "https:") {
+      throw new ManifestError('manifest: "app" must be an http or https URL');
+    }
+    appOrigin = parsedApp.origin;
+  } catch (error) {
+    if (error instanceof ManifestError) throw error;
+    throw new ManifestError('manifest: "app" must be a valid URL');
+  }
+  const repo = optionalText(value, "repo", "manifest");
+  if (repo !== undefined && !REPO_RE.test(repo)) {
+    throw new ManifestError('manifest: "repo" must match owner/repo');
+  }
   const evidence: Record<string, Evidence> = {};
   if (value.evidence !== undefined) {
     if (!isObject(value.evidence)) throw new ManifestError('manifest: "evidence" must be an object');
@@ -124,7 +178,7 @@ export function parseManifest(value: unknown, hash: (input: string) => string): 
     throw new ManifestError('manifest: "items" must be a non-empty list');
   }
   const items = value.items.map((raw, index) => {
-    const parsed = item(raw, index, evidence);
+    const parsed = item(raw, index, evidence, appOrigin);
     return { ...parsed, hash: hash(JSON.stringify(parsed)) };
   });
   const ids = new Set<string>();
@@ -136,8 +190,8 @@ export function parseManifest(value: unknown, hash: (input: string) => string): 
     version: 1,
     id: text(value, "id", "manifest"),
     title: text(value, "title", "manifest"),
-    repo: optionalText(value, "repo", "manifest"),
-    app: text(value, "app", "manifest"),
+    repo,
+    app,
     cwd: optionalText(value, "cwd", "manifest"),
     evidence,
     items,
