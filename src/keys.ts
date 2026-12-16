@@ -30,6 +30,10 @@ export interface KeyContext {
   open: boolean;
   inOverlay: boolean;
   inNote: boolean;
+  singleKeyShortcuts?: boolean;
+  inHelp?: boolean;
+  inList?: boolean;
+  onControl?: boolean;
 }
 
 export interface ShortcutEnv {
@@ -43,7 +47,9 @@ export interface NavigatorLike {
   userAgentData?: { platform?: string };
 }
 
-export function isApplePlatform(nav: NavigatorLike | undefined = typeof navigator !== "undefined" ? (navigator as NavigatorLike) : undefined): boolean {
+export function isApplePlatform(
+  nav: NavigatorLike | undefined = typeof navigator !== "undefined" ? (navigator as NavigatorLike) : undefined,
+): boolean {
   const platform = nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "";
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
@@ -55,32 +61,36 @@ function resolveEnv(env?: Partial<ShortcutEnv>): ShortcutEnv {
   };
 }
 
-export function formatShortcut(id: "toggle" | "submitNote" | "enter", env?: Partial<ShortcutEnv>): { keys: string[]; text: string } {
+export function formatShortcut(
+  id: "toggle" | "submitNote" | "enter",
+  env?: Partial<ShortcutEnv>,
+): { keys: string[]; text: string } {
   const { apple } = resolveEnv(env);
   if (id === "toggle") return apple ? { keys: ["⌥", "V"], text: "⌥V" } : { keys: ["Alt", "V"], text: "Alt+V" };
-  if (id === "submitNote") return apple ? { keys: ["⌘", "↵"], text: "⌘↵" } : { keys: ["Ctrl", "Enter"], text: "Ctrl+Enter" };
+  if (id === "submitNote")
+    return apple ? { keys: ["⌘", "↵"], text: "⌘↵" } : { keys: ["Ctrl", "Enter"], text: "Ctrl+Enter" };
   return apple ? { keys: ["↵"], text: "↵" } : { keys: ["Enter"], text: "Enter" };
 }
 
-export function shortcutsFor(env?: Partial<ShortcutEnv>): [keys: string[], label: string][] {
+export function shortcutsFor(env?: Partial<ShortcutEnv>): [keys: string[], label: string, singleKey?: boolean][] {
   const resolved = resolveEnv(env);
   return [
     [formatShortcut("toggle", resolved).keys, "Open or close Verso"],
     [formatShortcut("enter", resolved).keys, "Open the selected check"],
-    [["1–9"], "Open a check"],
-    [["J"], "Next check"],
-    [["K"], "Previous check"],
-    [["P"], "Pass"],
-    [["F"], "Fail (write a note first)"],
-    [["S"], "Skip"],
-    [["R"], "Create the start state"],
-    [["A"], "Run the check's action"],
-    [["O"], "Open the start page"],
-    [["C"], "Copy results"],
-    [["E"], "Save results to a file"],
+    [["1–9"], "Open a check", true],
+    [["J"], "Next check", true],
+    [["K"], "Previous check", true],
+    [["P"], "Pass", true],
+    [["F"], "Fail (write a note first)", true],
+    [["S"], "Skip", true],
+    [["R"], "Create the start state", true],
+    [["A"], "Run the check's action", true],
+    [["O"], "Open the start page", true],
+    [["C"], "Copy results", true],
+    [["E"], "Save results to a file", true],
     [formatShortcut("submitNote", resolved).keys, "Fail with the note"],
     [["Esc"], "Leave the note, go back to the list, or close"],
-    [["?"], "Show shortcuts"],
+    [["?"], "Show shortcuts", true],
   ];
 }
 
@@ -90,14 +100,18 @@ export function failNoteError(env?: Partial<ShortcutEnv>): string {
   return `Say what is wrong, then press ${formatShortcut("submitNote", resolved).text} or Fail.`;
 }
 
-export const SHORTCUTS: [keys: string[], label: string][] = shortcutsFor();
+export const SHORTCUTS: [keys: string[], label: string, singleKey?: boolean][] = shortcutsFor();
+
+const SPECIAL_KEYS: { [key: string]: KeyAction } = {
+  arrowdown: { type: "next" },
+  arrowup: { type: "prev" },
+  arrowright: { type: "details" },
+  escape: { type: "close" },
+};
 
 const LETTERS: { [key: string]: KeyAction } = {
   j: { type: "next" },
-  arrowdown: { type: "next" },
   k: { type: "prev" },
-  arrowup: { type: "prev" },
-  arrowright: { type: "details" },
   l: { type: "details" },
   p: { type: "vote", vote: "pass" },
   f: { type: "vote", vote: "fail" },
@@ -108,7 +122,6 @@ const LETTERS: { [key: string]: KeyAction } = {
   c: { type: "copy" },
   e: { type: "save" },
   "?": { type: "help" },
-  escape: { type: "close" },
 };
 
 export function keyAction(input: KeyInput, context: KeyContext): KeyAction | undefined {
@@ -121,6 +134,15 @@ export function keyAction(input: KeyInput, context: KeyContext): KeyAction | und
     return undefined;
   }
   if (!context.inOverlay || command || input.altKey) return undefined;
+  if (context.inHelp) {
+    if (input.key === "?" && context.singleKeyShortcuts !== false) return { type: "help" };
+    if (input.key === "Escape") return { type: "close" };
+    return undefined;
+  }
+  if (input.key === "Enter") return context.inList && !context.onControl ? { type: "details" } : undefined;
+  const lowered = input.key.toLowerCase();
+  if (SPECIAL_KEYS[lowered]) return SPECIAL_KEYS[lowered];
+  if (context.singleKeyShortcuts === false) return undefined;
   if (/^[1-9]$/.test(input.key)) return { type: "jump", index: Number(input.key) - 1 };
-  return LETTERS[input.key.toLowerCase()];
+  return LETTERS[lowered];
 }
