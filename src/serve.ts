@@ -18,6 +18,28 @@ export const MAX_RESULTS_BYTES = 1024 * 1024;
 
 export class PayloadTooLargeError extends Error {}
 
+const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+export function isAllowedHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader || /[\s@/?#\\]/.test(hostHeader)) return false;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return false;
+    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return ALLOWED_HOSTS.has(hostname);
+  } catch {
+    return false;
+  }
+}
+
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
 
 export function loadManifest(file: string): Manifest {
@@ -140,6 +162,11 @@ export function resolveResultsFile(resultsDir: string, manifestId: string): stri
 export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
   return createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    if (!isAllowedHost(request.headers.host)) {
+      response.writeHead(403, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Forbidden host" }));
+      return;
+    }
     const send = (status: number, payload: unknown, type = "application/json") => {
       response.writeHead(status, { "content-type": type, ...cors });
       response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
