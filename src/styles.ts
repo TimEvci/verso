@@ -272,6 +272,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .foot-actions { gap: 12px !important; }
 
 .help { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 16px; }
+.help:focus-visible { outline-offset: -2px; }
 .help h3 { margin: 0 0 8px; font-size: 11.5px; font-weight: 500; color: var(--text-3); }
 .help ul { list-style: none; margin: 0; padding: 0; display: grid; }
 .help li { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); }

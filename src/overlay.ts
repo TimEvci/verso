@@ -173,7 +173,7 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private focusCurrentRow() {
-    const target = this.saved.detail ? "[data-detail]" : `[data-row="${this.saved.current}"]`;
+    const target = this.help ? "[data-help]" : this.saved.detail ? "[data-detail]" : `[data-row="${this.saved.current}"]`;
     this.root.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
   }
 
@@ -189,7 +189,7 @@ export class VersoOverlay extends HTMLElement {
     const path = event.composedPath();
     const inOverlay = path.includes(this);
     const inNote = path.some((node) => node instanceof HTMLTextAreaElement && node.matches("[data-note]"));
-    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote });
+    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote, inHelp: this.help });
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -205,7 +205,8 @@ export class VersoOverlay extends HTMLElement {
       case "close":
         if (this.help) {
           this.help = false;
-          return this.render();
+          this.render();
+          return this.focusCurrentRow();
         }
         if (this.saved.detail) return this.showDetail(false);
         return this.setOpen(false);
@@ -241,7 +242,8 @@ export class VersoOverlay extends HTMLElement {
         return void this.results("save");
       case "help":
         this.help = !this.help;
-        return this.render();
+        this.render();
+        return this.focusCurrentRow();
     }
   }
 
@@ -439,6 +441,7 @@ export class VersoOverlay extends HTMLElement {
     const note = this.drafts[item.id] ?? record?.note ?? "";
     const focusedRow = this.root.activeElement?.getAttribute("data-row");
     const detailFocused = Boolean(this.root.activeElement?.hasAttribute("data-detail"));
+    const helpFocused = Boolean(this.root.activeElement?.hasAttribute("data-help"));
 
     const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
     const allDone = done === summary.total;
@@ -512,7 +515,7 @@ export class VersoOverlay extends HTMLElement {
       ([keys, label]) => `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
     ).join("");
 
-    const helpView = `<section class="help" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
+    const helpView = `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
 
     const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
       <footer class="foot list-foot">
@@ -569,7 +572,7 @@ export class VersoOverlay extends HTMLElement {
       </header>
       <div class="segments" aria-hidden="true">${segments}</div>
       ${this.help ? helpView : this.saved.detail ? detailView : listView}`;
-    if ((focusedRow !== null && focusedRow !== undefined) || detailFocused) this.focusCurrentRow();
+    if ((focusedRow !== null && focusedRow !== undefined) || detailFocused || helpFocused) this.focusCurrentRow();
   }
 }
 

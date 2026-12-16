@@ -10,4 +10,8 @@ describe("the overlay styles", () => {
     expect(rule(".btn")).toMatch(/background: var\(--control\)/);
     expect(rule(".vote")).toMatch(/background: var\(--control\)/);
   });
+
+  it("insets the help panel focus ring so the drawer does not clip it", () => {
+    expect(rule(".help:focus-visible")).toMatch(/outline-offset:\s*-2px/);
+  });
 });
