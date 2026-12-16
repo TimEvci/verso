@@ -49,7 +49,10 @@ let base = "";
 let port = 0;
 const app = "http://127.0.0.1:3000";
 
-function sendRaw(reqPath: string, options: { method?: string; host?: string | null; headers?: Record<string, string> } = {}) {
+function sendRaw(
+  reqPath: string,
+  options: { method?: string; host?: string | null; headers?: Record<string, string> } = {},
+) {
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
     const headers: Record<string, string> = { ...options.headers };
     if (options.host !== undefined && options.host !== null) {
@@ -111,18 +114,27 @@ describe("the Verso companion server", () => {
   });
 
   it("runs a declared command for the app's origin", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/setup`, { method: "POST", headers: { origin: app } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+      method: "POST",
+      headers: { origin: app },
+    });
     expect(response.status).toBe(200);
     expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
   });
 
   it("refuses a command from another origin", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/resend`, { method: "POST", headers: { origin: "https://evil.test" } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/resend`, {
+      method: "POST",
+      headers: { origin: "https://evil.test" },
+    });
     expect(response.status).toBe(403);
   });
 
   it("refuses a command the manifest does not declare", async () => {
-    const response = await fetch(`${base}/run/invoices.recipients.send/rm`, { method: "POST", headers: { origin: app } });
+    const response = await fetch(`${base}/run/invoices.recipients.send/rm`, {
+      method: "POST",
+      headers: { origin: app },
+    });
     expect(response.status).toBe(404);
   });
 
@@ -411,7 +423,15 @@ describe("the Verso companion server", () => {
 
 describe("isAllowedHost", () => {
   it("accepts loopback hosts with optional ports and mixed case", () => {
-    for (const host of ["127.0.0.1", "127.0.0.1:4870", "localhost", "localhost:4870", "LOCALHOST:4870", "[::1]", "[::1]:4870"]) {
+    for (const host of [
+      "127.0.0.1",
+      "127.0.0.1:4870",
+      "localhost",
+      "localhost:4870",
+      "LOCALHOST:4870",
+      "[::1]",
+      "[::1]:4870",
+    ]) {
       expect(isAllowedHost(host)).toBe(true);
     }
   });
@@ -446,17 +466,12 @@ describe("resolveResultsFile", () => {
     expect(resolveResultsFile(resultsDir, id)).toBe(path.resolve(resultsDir, `${id}.md`));
   });
 
-  it.each([
-    "../escaped-canary",
-    "a/b",
-    "a\\b",
-    "../verso-results-evil/canary",
-    "/etc/passwd",
-    "bad\0id",
-    "",
-  ])("rejects unsafe id %s", (id) => {
-    expect(resolveResultsFile(resultsDir, id)).toBeNull();
-  });
+  it.each(["../escaped-canary", "a/b", "a\\b", "../verso-results-evil/canary", "/etc/passwd", "bad\0id", ""])(
+    "rejects unsafe id %s",
+    (id) => {
+      expect(resolveResultsFile(resultsDir, id)).toBeNull();
+    },
+  );
 });
 
 describe("manifest and bundle caching", () => {
