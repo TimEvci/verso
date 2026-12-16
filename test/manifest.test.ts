@@ -23,6 +23,15 @@ describe("parseManifest", () => {
     ["an id without a dot", (m: any) => (m.items[1].id = "flat"), /screen\.element\.case/],
     ["an item with no steps", (m: any) => (m.items[1].steps = []), /steps/],
     ["a bad regular expression", (m: any) => (m.evidence.emails.match = "("), /regular expression/],
+    ["a nested quantifier regular expression", (m: any) => (m.evidence.emails.match = "^(a+)+$"), /unsafe regular expression/],
+    ["a star-in-star regular expression", (m: any) => (m.evidence.emails.match = "(a*)*b"), /unsafe regular expression/],
+    ["a nullable repetition regular expression", (m: any) => (m.evidence.emails.match = "^(a?)+b$"), /unsafe regular expression/],
+    ["an overlapping alternation inside repetition", (m: any) => (m.evidence.emails.match = "(a|aa)+"), /unsafe regular expression/],
+    ["overlapping character classes inside repetition", (m: any) => (m.evidence.emails.match = "(\\w|\\d)+"), /unsafe regular expression/],
+    ["a backreference regular expression", (m: any) => (m.evidence.emails.match = "([a-z]+)\\1+"), /unsafe regular expression/],
+    ["adjacent overlapping unbounded quantifiers", (m: any) => (m.evidence.emails.match = "a+a+b"), /unsafe regular expression/],
+    ["grouped adjacent overlapping unbounded quantifiers", (m: any) => (m.evidence.emails.match = "(a+)(a+)b"), /unsafe regular expression/],
+    ["an overly long regular expression", (m: any) => (m.evidence.emails.match = "a".repeat(513)), /maximum length/],
     ["another version", (m: any) => (m.version = 2), /version/],
     ["a repo with quotes", (m: any) => (m.repo = 'Owner/app" onclick="alert(1)'), /owner\/repo/],
     ["a repo without a slash", (m: any) => (m.repo = "OwnerOnly"), /owner\/repo/],
@@ -58,6 +67,19 @@ describe("parseManifest", () => {
     const withOrigin = structuredClone(raw);
     (withOrigin.items[1] as any).start = "http://127.0.0.1:3000/orders/42";
     expect(parseManifest(withOrigin, hash).items[1]?.start).toBe("http://127.0.0.1:3000/orders/42");
+  });
+
+  it("accepts safe evidence regular expressions including disjoint alternations and quantifiers", () => {
+    for (const pattern of [
+      "order placed: (?<order>\\d+) total=(?<total>\\S+)",
+      "webhook (?<event>payment\\.[a-z_]+) for order (?<order>\\d+)",
+      "(?:foo|bar)+ \\S+\\s+\\S+",
+      "a".repeat(512),
+    ]) {
+      const valid = structuredClone(raw);
+      valid.evidence.emails.match = pattern;
+      expect(() => parseManifest(valid, hash)).not.toThrow();
+    }
   });
 
   it.each(["app-v1", "example-v1", "release_2.0"])("accepts valid manifest id %s", (id) => {

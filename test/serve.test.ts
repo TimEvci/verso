@@ -1,23 +1,60 @@
 import { appendFileSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
+import { request as httpRequest } from "node:http";
+import { type AddressInfo, createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { createVersoServer, resolveResultsFile } from "../src/serve";
+import {
+  createVersoServer,
+  isAllowedHost,
+  MAX_EVIDENCE_LINE_LENGTH,
+  MAX_RESULTS_BYTES,
+  readEvidence,
+  resolveResultsFile,
+} from "../src/serve";
 import { raw } from "./fixtures";
 
 const dir = mkdtempSync(path.join(tmpdir(), "verso-"));
 const log = path.join(dir, "app.log");
 const server = createVersoServer({ manifestFile: path.join(dir, "checklist.yaml"), resultsDir: path.join(dir, "results") });
+let port = 0;
 let base = "";
 const app = "http://127.0.0.1:3000";
+const builtOverlay = path.resolve(import.meta.dirname, "..", "dist", "verso.js");
+
+function sendRaw(reqPath: string, options: { method?: string; host?: string | null; headers?: Record<string, string> } = {}) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const headers: Record<string, string> = { ...options.headers };
+    if (options.host !== undefined && options.host !== null) {
+      headers.Host = options.host;
+    }
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: reqPath,
+        method: options.method ?? "GET",
+        setHost: options.host === undefined,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(chunk as Buffer));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 beforeAll(async () => {
   writeFileSync(path.join(dir, "checklist.yaml"), stringify(raw));
   writeFileSync(log, "boot\n");
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  port = (server.address() as AddressInfo).port;
+  base = `http://127.0.0.1:${port}`;
 });
 afterAll(() => server.close());
 
@@ -57,6 +94,153 @@ describe("the Verso companion server", () => {
     expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
   });
 
+  it("rejects nested-quantifier evidence regexes without stalling concurrent requests", async () => {
+    const redosDir = mkdtempSync(path.join(tmpdir(), "verso-redos-"));
+    const redosManifest = structuredClone(raw);
+    redosManifest.evidence.emails.match = "^(a+)+$";
+    writeFileSync(path.join(redosDir, "checklist.yaml"), stringify(redosManifest));
+    writeFileSync(path.join(redosDir, "app.log"), `${"a".repeat(25)}!\n`);
+    const redosServer = createVersoServer({
+      manifestFile: path.join(redosDir, "checklist.yaml"),
+      resultsDir: path.join(redosDir, "results"),
+    });
+    await new Promise<void>((resolve) => redosServer.listen(0, "127.0.0.1", resolve));
+    const redosBase = `http://127.0.0.1:${(redosServer.address() as AddressInfo).port}`;
+    try {
+      const t0 = performance.now();
+      const evidencePromise = fetch(`${redosBase}/evidence/emails?offset=0`);
+      await new Promise((r) => setTimeout(r, 20));
+      const tConcurrentStart = performance.now();
+      const manifestRes = await fetch(`${redosBase}/manifest.json`);
+      const concurrentMs = performance.now() - tConcurrentStart;
+      const evidenceRes = await evidencePromise;
+      const evidenceMs = performance.now() - t0;
+
+      expect(evidenceRes.status).toBe(500);
+      expect(manifestRes.status).toBe(500);
+      expect(evidenceMs).toBeLessThan(500);
+      expect(concurrentMs).toBeLessThan(200);
+    } finally {
+      redosServer.close();
+    }
+  });
+
+  it("truncates evidence lines longer than MAX_EVIDENCE_LINE_LENGTH before matching", async () => {
+    const longLog = path.join(dir, "long.log");
+    const longLine = `PREFIX_OK ${"x".repeat(MAX_EVIDENCE_LINE_LENGTH)} SUFFIX_TOO_FAR\n`;
+    writeFileSync(longLog, longLine);
+
+    const prefixResult = await readEvidence(longLog, "PREFIX_OK", 0);
+    expect(prefixResult.entries).toHaveLength(1);
+
+    const suffixResult = await readEvidence(longLog, "SUFFIX_TOO_FAR", 0);
+    expect(suffixResult.entries).toHaveLength(0);
+
+    await expect(readEvidence(longLog, "^(a+)+$", 0)).rejects.toThrow(/unsafe regular expression/);
+  });
+
+  it("rejects oversized POST /results payloads with 413 and writes no file", async () => {
+    const isolatedDir = mkdtempSync(path.join(tmpdir(), "verso-large-"));
+    const resultsDir = path.join(isolatedDir, "results");
+    writeFileSync(path.join(isolatedDir, "checklist.yaml"), stringify(raw));
+    const isolatedServer = createVersoServer({
+      manifestFile: path.join(isolatedDir, "checklist.yaml"),
+      resultsDir,
+    });
+    await new Promise<void>((resolve) => isolatedServer.listen(0, "127.0.0.1", resolve));
+    const isolatedBase = `http://127.0.0.1:${(isolatedServer.address() as AddressInfo).port}`;
+    try {
+      const postRes = await fetch(`${isolatedBase}/results`, {
+        method: "POST",
+        headers: { origin: app, "content-type": "text/markdown" },
+        body: "x".repeat(12 * 1024 * 1024),
+      });
+      expect(postRes.status).toBe(413);
+      expect(existsSync(path.join(resultsDir, `${raw.id}.md`))).toBe(false);
+    } finally {
+      isolatedServer.close();
+    }
+  });
+
+  it("rejects oversized chunked UTF-8 POST /results streams with 413 and writes no file", async () => {
+    const isolatedDir = mkdtempSync(path.join(tmpdir(), "verso-chunked-"));
+    const resultsDir = path.join(isolatedDir, "results");
+    writeFileSync(path.join(isolatedDir, "checklist.yaml"), stringify(raw));
+    const isolatedServer = createVersoServer({
+      manifestFile: path.join(isolatedDir, "checklist.yaml"),
+      resultsDir,
+    });
+    await new Promise<void>((resolve) => isolatedServer.listen(0, "127.0.0.1", resolve));
+    const isolatedBase = `http://127.0.0.1:${(isolatedServer.address() as AddressInfo).port}`;
+    try {
+      // Each "😀" is 4 UTF-8 bytes; 300_000 chars = 1,200,000 bytes > MAX_RESULTS_BYTES (1 MiB)
+      const chunk = new TextEncoder().encode("😀".repeat(10_000)); // 40,000 bytes
+      const chunkCount = Math.ceil((MAX_RESULTS_BYTES + 1) / chunk.byteLength) + 1;
+      let sent = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= chunkCount) {
+            controller.close();
+            return;
+          }
+          sent++;
+          controller.enqueue(chunk);
+        },
+      });
+      const postRes = await fetch(`${isolatedBase}/results`, {
+        method: "POST",
+        headers: { origin: app, "content-type": "text/markdown" },
+        body: stream,
+        // @ts-expect-error Node fetch requires duplex for streaming request bodies
+        duplex: "half",
+      });
+      expect(postRes.status).toBe(413);
+      expect(existsSync(path.join(resultsDir, `${raw.id}.md`))).toBe(false);
+    } finally {
+      isolatedServer.close();
+    }
+  });
+
+  it("rejects untrusted Host headers on GET and OPTIONS endpoints", async () => {
+    const badHost = `rebind.example:${port}`;
+    for (const reqPath of ["/manifest.json", "/evidence/emails?offset=0", "/verso.js"]) {
+      const res = await sendRaw(reqPath, { host: badHost });
+      expect(res.status).toBe(403);
+      expect(JSON.parse(res.body)).toEqual({ error: "Forbidden host" });
+    }
+    const optRes = await sendRaw("/manifest.json", { method: "OPTIONS", host: badHost });
+    expect(optRes.status).toBe(403);
+    expect(JSON.parse(optRes.body)).toEqual({ error: "Forbidden host" });
+  });
+
+  it("rejects missing and malformed Host headers", async () => {
+    for (const host of ["", `evil@127.0.0.1:${port}`, `127.0.0.1:${port}/path`]) {
+      const res = await sendRaw("/manifest.json", { host });
+      expect(res.status).toBe(403);
+      expect(JSON.parse(res.body)).toEqual({ error: "Forbidden host" });
+    }
+    const rawHttp10 = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection({ host: "127.0.0.1", port }, () => {
+        socket.write("GET /manifest.json HTTP/1.0\r\n\r\n");
+      });
+      const chunks: Buffer[] = [];
+      socket.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      socket.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      socket.on("error", reject);
+    });
+    expect(rawHttp10).toMatch(/^HTTP\/1\.1 403 Forbidden\r\n/);
+    expect(rawHttp10).toContain('{"error":"Forbidden host"}');
+  });
+
+  it("allows loopback Host headers", async () => {
+    const expectedOverlayStatus = existsSync(builtOverlay) ? 200 : 404;
+    for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `LOCALHOST:${port}`, `[::1]:${port}`]) {
+      expect((await sendRaw("/manifest.json", { host })).status).toBe(200);
+      expect((await sendRaw("/evidence/emails?offset=0", { host })).status).toBe(200);
+      expect((await sendRaw("/verso.js", { host })).status).toBe(expectedOverlayStatus);
+    }
+  });
+
   it("never writes results outside resultsDir when a manifest has a traversal id", async () => {
     const isolated = mkdtempSync(path.join(tmpdir(), "verso-traversal-"));
     const resultsDir = path.join(isolated, "results");
@@ -78,6 +262,36 @@ describe("the Verso companion server", () => {
       expect(existsSync(path.join(isolated, "escaped-canary.md"))).toBe(false);
     } finally {
       testServer.close();
+    }
+  });
+});
+
+describe("isAllowedHost", () => {
+  it("accepts loopback hosts with optional ports and mixed case", () => {
+    for (const host of ["127.0.0.1", "127.0.0.1:4870", "localhost", "localhost:4870", "LOCALHOST:4870", "[::1]", "[::1]:4870"]) {
+      expect(isAllowedHost(host)).toBe(true);
+    }
+  });
+
+  it("rejects missing, non-loopback, and malformed hosts", () => {
+    for (const host of [
+      undefined,
+      "",
+      "rebind.example",
+      "rebind.example:4870",
+      "127.0.0.1.evil.com:4870",
+      "localhost.evil.com:4870",
+      "evil@127.0.0.1:4870",
+      "127.0.0.1:4870/path",
+      "127.0.0.1:4870?query=1",
+      "127.0.0.1:4870#frag",
+      "127.0.0.1 4870",
+      " 127.0.0.1:4870",
+      "localhost:99999",
+      "localhost:abc",
+      ":4870",
+    ]) {
+      expect(isAllowedHost(host)).toBe(false);
     }
   });
 });

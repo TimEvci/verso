@@ -1,3 +1,5 @@
+import { validateEvidenceRegex } from "./regex";
+
 export type Vote = "pass" | "fail" | "skip";
 
 export interface Command {
@@ -162,10 +164,9 @@ export function parseManifest(value: unknown, hash: (input: string) => string): 
     for (const [key, source] of Object.entries(value.evidence)) {
       if (!isObject(source)) throw new ManifestError(`evidence.${key} must be an object`);
       const match = text(source, "match", `evidence.${key}`);
-      try {
-        new RegExp(match);
-      } catch {
-        throw new ManifestError(`evidence.${key}: "match" is not a valid regular expression`);
+      const check = validateEvidenceRegex(match);
+      if (!check.ok) {
+        throw new ManifestError(`evidence.${key}: ${check.reason}`);
       }
       evidence[key] = {
         file: text(source, "file", `evidence.${key}`),
