@@ -20,7 +20,13 @@
     "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --loader:.css=text --minify --outfile=dist/verso.js",
     "typecheck": "tsc",
     "test": "vitest run",
-    "check": "npm run typecheck && npm test && npm run build && python3 .agents/verify-skills.py",
+    "check": "pnpm typecheck && pnpm test && pnpm build && python3 .agents/verify-skills.py",
     "serve": "tsx src/serve.ts"
+  },
+  "packageManager": "pnpm@10.22.0",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
   }
 }

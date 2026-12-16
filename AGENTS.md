@@ -1,6 +1,6 @@
 # Verso
 
-- Check command: `npm run check`. CI runs it on every push and PR.
+- Check command: `pnpm check`. CI runs it on every push and PR.
 - `private: true` stays in `package.json`. Publishing to npm and the license are the owner's open decisions.
 - `checklists/example.yaml` must show every manifest field. When you add a field, add it there; `test/example.test.ts` loads it.
 
