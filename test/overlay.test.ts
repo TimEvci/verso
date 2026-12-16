@@ -56,6 +56,102 @@ const MANIFEST: Manifest = {
   ],
 };
 
+const A11Y_MANIFEST: Manifest = {
+  version: 1,
+  id: "test-a11y",
+  title: "Release checks",
+  app: "http://localhost:3000",
+  repo: "TimEvci/verso",
+  evidence: {},
+  items: [
+    {
+      id: "checkout",
+      title: "Checkout completes with a saved card",
+      pr: 1,
+      tags: ["money"],
+      steps: ["Open cart"],
+      expect: "Receipt shown",
+      evidence: [],
+      actions: [],
+      hash: "h1",
+    },
+    {
+      id: "login",
+      title: "Magic link signs the user in",
+      pr: 2,
+      tags: ["auth"],
+      steps: ["Request link"],
+      expect: "Dashboard loads",
+      evidence: [],
+      actions: [],
+      hash: "h2",
+    },
+    {
+      id: "export",
+      title: "Invoice history exports to CSV",
+      tags: [],
+      steps: ["Click export"],
+      expect: "CSV downloads",
+      evidence: [],
+      actions: [],
+      hash: "h3",
+    },
+  ],
+};
+
+function normalize(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function collectText(node: Node, { includeSr }: { includeSr: boolean }): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+  if (node.nodeType !== Node.ELEMENT_NODE) return "";
+  const el = node as Element;
+  if (el.getAttribute("aria-hidden") === "true") return "";
+  if (!includeSr && el.classList.contains("sr")) return "";
+  const parts: string[] = [];
+  for (const child of el.childNodes) {
+    const text = collectText(child, { includeSr });
+    if (text) parts.push(text);
+  }
+  return parts.join(el.matches(".launcher, .row, .row-text") ? " " : "");
+}
+
+function accessibleName(el: Element): string {
+  const ariaLabel = el.getAttribute("aria-label");
+  if (ariaLabel) return normalize(ariaLabel);
+  return normalize(collectText(el, { includeSr: true }));
+}
+
+function visibleText(el: Element): string {
+  return normalize(collectText(el, { includeSr: false }));
+}
+
+async function mountA11yOverlay(saved?: object): Promise<{ root: ShadowRoot; panel: HTMLElement }> {
+  localStorage.clear();
+  if (saved) localStorage.setItem(`verso:${A11Y_MANIFEST.id}`, JSON.stringify(saved));
+  (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL(A11Y_MANIFEST.app);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(JSON.stringify(A11Y_MANIFEST), { status: 200, headers: { "Content-Type": "application/json" } }),
+    ),
+  );
+  mount("http://127.0.0.1:4173");
+  const host = document.querySelector("verso-overlay") as VersoOverlay;
+  await vi.waitFor(() => {
+    expect(host.shadowRoot?.querySelector("[data-launcher]")).not.toBeNull();
+    const panel =
+      host.shadowRoot?.querySelector<HTMLElement>("[data-panel]") ??
+      document.querySelector<HTMLElement>("[data-panel]");
+    expect(panel?.querySelector("header.top")).not.toBeNull();
+  });
+  const root = host.shadowRoot as ShadowRoot;
+  const panel = (root.querySelector<HTMLElement>("[data-panel]") ??
+    document.querySelector<HTMLElement>("[data-panel]"))!;
+  return { root, panel };
+}
 const manifestFixture = {
   version: 1,
   id: "app-v1",
@@ -153,6 +249,8 @@ async function mountOverlay(options: { records: Records; current?: number; detai
 
 afterEach(() => {
   while (mounted.length) mounted.pop()?.disconnectedCallback();
+  for (const el of document.querySelectorAll("verso-overlay")) el.remove();
+  for (const el of document.querySelectorAll("[data-ui-portal]")) el.remove();
   document.body.innerHTML = "";
   localStorage.clear();
   vi.unstubAllGlobals();
@@ -324,6 +422,85 @@ describe("the overlay", () => {
     [3 * 3600, "3 h ago"],
   ])("says a vote %i seconds old is %s", (seconds, text) => {
     expect(ago(new Date(now.getTime() - seconds * 1000).toISOString(), now)).toBe(text);
+  });
+
+  it("derives .launcher accessible name from visible text with .sr context and hidden keycaps", async () => {
+    const { root } = await mountA11yOverlay();
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
+
+    expect(launcher.hasAttribute("aria-label")).toBe(false);
+    expect(launcher.getAttribute("aria-keyshortcuts")).toBe("Alt+V");
+
+    const kbds = [...launcher.querySelectorAll("kbd")];
+    expect(kbds.length).toBe(2);
+    for (const keycap of kbds) expect(keycap.getAttribute("aria-hidden")).toBe("true");
+
+    const name = accessibleName(launcher);
+    const visible = visibleText(launcher);
+    expect(visible).toContain("Verso");
+    expect(visible).toContain("0/3");
+    for (const token of visible.split(" ")) expect(name).toContain(token);
+    expect(name).toContain("checklist");
+    expect(name).toContain("checked");
+  });
+
+  it("derives .row accessible names from visible text and includes vote status via .sr", async () => {
+    const now = new Date().toISOString();
+    const { panel } = await mountA11yOverlay({
+      records: {
+        checkout: { vote: "fail", note: "Card declined", at: now, hash: "h1" },
+        login: { vote: "pass", at: now, hash: "h2" },
+      },
+      vars: {},
+      offsets: {},
+      current: 0,
+    });
+
+    const rows = [...panel.querySelectorAll<HTMLButtonElement>("button.row")];
+    expect(rows).toHaveLength(3);
+
+    for (const [index, row] of rows.entries()) {
+      expect(row.hasAttribute("aria-label")).toBe(false);
+      const keycap = row.querySelector("kbd");
+      expect(keycap?.getAttribute("aria-hidden")).toBe("true");
+
+      const name = accessibleName(row);
+      const visible = visibleText(row);
+      expect(name).toContain(visible);
+      expect(name).toContain(A11Y_MANIFEST.items[index]!.title);
+    }
+
+    expect(accessibleName(rows[0]!)).toContain("Card declined");
+    expect(accessibleName(rows[0]!)).toContain("Failed");
+    expect(accessibleName(rows[1]!)).toContain("Passed");
+    expect(accessibleName(rows[2]!)).toContain("Open");
+  });
+
+  it("derives .back accessible name from visible progress text with .sr label and Escape shortcut", async () => {
+    const { panel } = await mountA11yOverlay({ records: {}, vars: {}, offsets: {}, current: 0, detail: true });
+    const back = panel.querySelector<HTMLButtonElement>("button.back")!;
+
+    expect(back.hasAttribute("aria-label")).toBe(false);
+    expect(back.getAttribute("aria-keyshortcuts")).toBe("Escape");
+
+    const name = accessibleName(back);
+    const visible = visibleText(back);
+    expect(visible).toBe("1 of 3");
+    expect(name).toContain(visible);
+    expect(name).toContain("Back to all checks");
+
+    for (const keycap of panel.querySelectorAll(".vote kbd, .foot-actions kbd, .icon kbd")) {
+      expect(keycap.getAttribute("aria-hidden")).toBe("true");
+    }
+  });
+
+  it("keeps non-button shortcut <kbd> elements readable to assistive technology", async () => {
+    const { panel } = await mountA11yOverlay();
+    const footerHintKbds = [...panel.querySelectorAll(".list-foot > span:first-child kbd")];
+    expect(footerHintKbds.length).toBeGreaterThan(0);
+    for (const keycap of footerHintKbds) {
+      expect(keycap.hasAttribute("aria-hidden")).toBe(false);
+    }
   });
 
   it("persists single-key shortcut preference globally and degrades safely when storage fails", () => {

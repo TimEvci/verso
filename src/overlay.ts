@@ -145,7 +145,8 @@ const VOTE_LABEL: { [vote in Vote | "open"]: string } = {
   open: "Open",
 };
 
-const kbd = (keys: string) => `<kbd>${escapeHtml(keys)}</kbd>`;
+const kbd = (keys: string, { hidden = false } = {}) =>
+  `<kbd${hidden ? ' aria-hidden="true"' : ""}>${escapeHtml(keys)}</kbd>`;
 
 export const PREFS_KEY = "verso:prefs";
 
@@ -700,7 +701,7 @@ export class VersoOverlay extends HTMLElement {
     const listScroll = sameView && mode === "list" ? (panel.querySelector<HTMLElement>(".list")?.scrollTop ?? 0) : 0;
     const focusTarget = this.captureFocus(panel);
     const singleKeys = this.prefs.singleKeyShortcuts;
-    const singleKbd = (keys: string) => (singleKeys ? ` ${kbd(keys)}` : "");
+    const singleKbd = (keys: string) => (singleKeys ? ` ${kbd(keys, { hidden: true })}` : "");
 
     const launcher = this.root.querySelector("[data-launcher]") as HTMLElement;
     const allDone = done === summary.total;
@@ -709,8 +710,7 @@ export class VersoOverlay extends HTMLElement {
     launcher.title = "Verso checklist (⌥V)";
     launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
       allDone ? (blocked ? ICONS.fail : ICONS.pass) : ICONS.mark
-    }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span></span><span class="launcher-label">Verso ${kbd("⌥")}${kbd("V")}</span>`;
-    launcher.setAttribute("aria-label", `Verso checklist, ${done} of ${summary.total} checked. Alt V.`);
+    }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span><span class="sr"> checked</span></span><span class="launcher-label">Verso<span class="sr"> checklist</span> ${kbd("⌥", { hidden: true })}${kbd("V", { hidden: true })}</span>`;
 
     const segments = manifest.items
       .map((entry) => {
@@ -738,11 +738,12 @@ export class VersoOverlay extends HTMLElement {
         const rowNote = rowNoteText ? `<span class="row-note">${escapeHtml(rowNoteText)}</span>` : "";
         const voteLabel = blockedSkip ? "Skipped — blocks release" : VOTE_LABEL[vote];
         return `<li>
-          <button class="row ${vote}${blockedSkip ? " blocked" : ""}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}" aria-label="${escapeHtml(entry.title)}. ${voteLabel}.">
+          <button class="row ${vote}${blockedSkip ? " blocked" : ""}${selected ? " selected" : ""}${this.popped === entry.id ? " pop" : ""}" data-do="go:${index}" data-row="${index}" tabindex="${selected ? 0 : -1}" aria-current="${selected ? "true" : "false"}">
             <span class="status ${vote}${blockedSkip ? " blocked" : ""}">${ICONS[vote]}</span>
             <span class="row-text"><span class="row-title">${escapeHtml(entry.title)}</span>${rowNote}</span>
             ${entryRecord ? `<span class="row-when">${ago(entryRecord.at, now)}</span>` : entry.pr ? `<span class="row-meta">#${entry.pr}</span>` : ""}
-            ${singleKeys && index < 9 ? kbd(String(index + 1)) : ""}
+            ${singleKeys && index < 9 ? kbd(String(index + 1), { hidden: true }) : ""}
+            <span class="sr">${voteLabel}</span>
           </button>
         </li>`;
       })
@@ -799,7 +800,7 @@ export class VersoOverlay extends HTMLElement {
     const helpRows = visibleShortcuts
       .map(
         ([keys, label]) =>
-          `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
+          `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map((key) => kbd(key)).join("")}</span></li>`,
       )
       .join("");
 
@@ -836,7 +837,7 @@ export class VersoOverlay extends HTMLElement {
 
     const detailView = `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
         <div class="meta">
-          <button class="back" data-do="back" aria-label="Back to all checks (Escape)">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}</button>
+          <button class="back" data-do="back" aria-keyshortcuts="Escape">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}<span class="sr"> Back to all checks</span></button>
           ${item.tags.map((tag) => `<span class="tag ${escapeHtml(tag)}">${escapeHtml(tag)}</span>`).join("")}
           ${prUrl ? `<a class="pr" href="${escapeHtml(prUrl)}" target="_blank" rel="noreferrer">PR #${item.pr} ${ICONS.external}</a>` : ""}
         </div>
@@ -881,7 +882,7 @@ export class VersoOverlay extends HTMLElement {
           <ui-drawer-title class="title">${escapeHtml(manifest.title)}</ui-drawer-title>
           <ui-drawer-description class="sub"><span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}${blockedSkipText ? ` · ${blockedSkipText}` : ""}</ui-drawer-description>
         </div>
-        <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${singleKeys ? kbd("?") : '<span class="icon-glyph" aria-hidden="true">?</span>'}</button>
+        <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="${this.help}">${singleKeys ? kbd("?", { hidden: true }) : '<span class="icon-glyph" aria-hidden="true">?</span>'}</button>
         <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
       </header>
       <div class="segments" aria-hidden="true">${segments}</div>
