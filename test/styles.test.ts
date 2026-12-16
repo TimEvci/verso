@@ -10,4 +10,11 @@ describe("the overlay styles", () => {
     expect(rule(".btn")).toMatch(/background: var\(--control\)/);
     expect(rule(".vote")).toMatch(/background: var\(--control\)/);
   });
+
+  it("hides only keyboard hints on coarse pointers, keeping blocking skip warnings visible", () => {
+    const coarse = overlayCss.match(/@media \(pointer: coarse\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
+    expect(coarse).toContain(".foot-hint { visibility: hidden; }");
+    expect(coarse).not.toContain(".foot > span:first-child");
+    expect(coarse).not.toContain(".foot-warn");
+  });
 });
