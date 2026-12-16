@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createReadStream, type FSWatcher, readFileSync, watch } from "node:fs";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,11 +11,21 @@ import { findCommand, type Manifest, parseManifest } from "./manifest";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMMAND_TIMEOUT_MS = 180_000;
 const MAX_EVIDENCE_BYTES = 256 * 1024;
+const WATCH_DEBOUNCE_MS = 50;
 
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
 
 export function loadManifest(file: string): Manifest {
   return parseManifest(parseYaml(readFileSync(file, "utf8")), hash);
+}
+
+async function fileSize(file: string): Promise<number | null> {
+  try {
+    return (await stat(file)).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 export interface EvidenceEntry {
@@ -29,8 +39,8 @@ export async function readEvidence(
   match: string,
   offset: number,
 ): Promise<{ offset: number; entries: EvidenceEntry[] }> {
-  if (!existsSync(file)) return { offset: 0, entries: [] };
-  const size = statSync(file).size;
+  const size = await fileSize(file);
+  if (size === null) return { offset: 0, entries: [] };
   const start = offset > size ? 0 : Math.max(offset, size - MAX_EVIDENCE_BYTES);
   if (start >= size) return { offset: size, entries: [] };
   const chunks: Buffer[] = [];
@@ -94,21 +104,37 @@ export interface ServeOptions {
   resultsDir: string;
 }
 
-export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
-  const baseDir = path.dirname(path.resolve(manifestFile));
-  return createServer(async (request: IncomingMessage, response: ServerResponse) => {
-    const send = (status: number, payload: unknown, type = "application/json") => {
-      response.writeHead(status, { "content-type": type, ...cors });
-      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
-    };
-    let manifest: Manifest;
-    try {
-      manifest = loadManifest(manifestFile);
-    } catch (error) {
-      response.writeHead(500, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: (error as Error).message }));
-      return;
+type ManifestSnapshot =
+  | {
+      ok: true;
+      manifest: Manifest;
+      appOrigin: string;
+      cors: Record<string, string>;
+      manifestJson: Buffer;
     }
+  | {
+      ok: false;
+      error: string;
+    };
+
+function sanitizeManifestJson(manifest: Manifest): Buffer {
+  const { cwd: _cwd, ...rest } = manifest;
+  return Buffer.from(
+    JSON.stringify({
+      ...rest,
+      items: rest.items.map(({ setup, actions, ...item }) => ({
+        ...item,
+        setup: setup && { id: setup.id, label: setup.label },
+        actions: actions.map(({ id, label }) => ({ id, label })),
+      })),
+    }),
+    "utf8",
+  );
+}
+
+async function loadManifestSnapshot(file: string): Promise<ManifestSnapshot> {
+  try {
+    const manifest = parseManifest(parseYaml(await readFile(file, "utf8")), hash);
     const appOrigin = new URL(manifest.app).origin;
     const cors = {
       "access-control-allow-origin": appOrigin,
@@ -116,27 +142,220 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       "access-control-allow-headers": "content-type",
       vary: "origin",
     };
+    return { ok: true, manifest, appOrigin, cors, manifestJson: sanitizeManifestJson(manifest) };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
+}
+
+export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
+  const resolvedManifest = path.resolve(manifestFile);
+  const baseDir = path.dirname(resolvedManifest);
+  const manifestBasename = path.basename(resolvedManifest);
+  const bundleFile = path.join(ROOT, "dist", "verso.js");
+  const distDir = path.dirname(bundleFile);
+  const bundleBasename = path.basename(bundleFile);
+
+  let closed = false;
+
+  let manifestSnapshot: ManifestSnapshot | null = null;
+  let manifestReloadInFlight: Promise<ManifestSnapshot> | null = null;
+  let manifestReloadQueued = false;
+  let manifestWatcher: FSWatcher | null = null;
+  let manifestWatchFailed = false;
+  let manifestDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function reloadManifest(): Promise<ManifestSnapshot> {
+    if (manifestReloadInFlight) {
+      manifestReloadQueued = true;
+      return manifestReloadInFlight;
+    }
+    manifestReloadInFlight = (async () => {
+      try {
+        while (true) {
+          manifestReloadQueued = false;
+          const next = await loadManifestSnapshot(resolvedManifest);
+          manifestSnapshot = next;
+          if (!manifestReloadQueued || closed) return next;
+        }
+      } finally {
+        manifestReloadInFlight = null;
+      }
+    })();
+    return manifestReloadInFlight;
+  }
+
+  function scheduleManifestReload() {
+    if (closed) return;
+    if (manifestDebounceTimer) clearTimeout(manifestDebounceTimer);
+    manifestDebounceTimer = setTimeout(() => {
+      manifestDebounceTimer = null;
+      if (!closed) void reloadManifest();
+    }, WATCH_DEBOUNCE_MS);
+  }
+
+  function startManifestWatcher() {
+    if (closed || manifestWatcher) return;
+    try {
+      const watcher = watch(baseDir, (_eventType, filename) => {
+        if (filename === null || filename.toString() === manifestBasename) {
+          scheduleManifestReload();
+        }
+      });
+      watcher.on("error", () => {
+        manifestWatchFailed = true;
+        watcher.close();
+        if (manifestWatcher === watcher) manifestWatcher = null;
+      });
+      manifestWatcher = watcher;
+      manifestWatchFailed = false;
+    } catch {
+      manifestWatchFailed = true;
+    }
+  }
+
+  async function getManifestSnapshot(): Promise<ManifestSnapshot> {
+    if (!manifestWatcher && !manifestWatchFailed && !closed) {
+      startManifestWatcher();
+    }
+    if (manifestWatchFailed) {
+      const next = await reloadManifest();
+      if (next.ok && !manifestWatcher && !closed) startManifestWatcher();
+      return next;
+    }
+    if (manifestSnapshot !== null) return manifestSnapshot;
+    return reloadManifest();
+  }
+
+  let bundleContent: Buffer | null = null;
+  let bundleLoaded = false;
+  let bundleMtimeMs: number | null = null;
+  let bundleReloadInFlight: Promise<Buffer | null> | null = null;
+  let bundleReloadQueued = false;
+  let bundleWatcher: FSWatcher | null = null;
+  let bundleWatchFailed = false;
+  let bundleDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function readBundleFile(): Promise<Buffer | null> {
+    try {
+      return await readFile(bundleFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  function reloadBundle(): Promise<Buffer | null> {
+    if (bundleReloadInFlight) {
+      bundleReloadQueued = true;
+      return bundleReloadInFlight;
+    }
+    bundleReloadInFlight = (async () => {
+      try {
+        while (true) {
+          bundleReloadQueued = false;
+          const content = await readBundleFile();
+          bundleContent = content;
+          bundleLoaded = true;
+          if (!bundleReloadQueued || closed) return content;
+        }
+      } finally {
+        bundleReloadInFlight = null;
+      }
+    })();
+    return bundleReloadInFlight;
+  }
+
+  function scheduleBundleReload() {
+    if (closed) return;
+    if (bundleDebounceTimer) clearTimeout(bundleDebounceTimer);
+    bundleDebounceTimer = setTimeout(() => {
+      bundleDebounceTimer = null;
+      if (!closed) void reloadBundle();
+    }, WATCH_DEBOUNCE_MS);
+  }
+
+  function startBundleWatcher() {
+    if (closed || bundleWatcher) return;
+    try {
+      const watcher = watch(distDir, (_eventType, filename) => {
+        if (filename === null || filename.toString() === bundleBasename) {
+          scheduleBundleReload();
+        }
+      });
+      watcher.on("error", () => {
+        bundleWatchFailed = true;
+        watcher.close();
+        if (bundleWatcher === watcher) bundleWatcher = null;
+      });
+      bundleWatcher = watcher;
+      bundleWatchFailed = false;
+    } catch {
+      bundleWatchFailed = true;
+    }
+  }
+
+  async function getBundle(): Promise<Buffer | null> {
+    if (!bundleWatcher && !bundleWatchFailed && !closed) {
+      startBundleWatcher();
+    }
+    if (bundleWatchFailed) {
+      try {
+        const info = await stat(bundleFile);
+        if (!bundleLoaded || bundleMtimeMs !== info.mtimeMs || bundleContent === null) {
+          bundleContent = await readFile(bundleFile);
+          bundleMtimeMs = info.mtimeMs;
+          bundleLoaded = true;
+        }
+        if (!bundleWatcher && !closed) startBundleWatcher();
+        return bundleContent;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          bundleContent = null;
+          bundleMtimeMs = null;
+          bundleLoaded = true;
+          return null;
+        }
+        throw error;
+      }
+    }
+    if (bundleLoaded) return bundleContent;
+    return reloadBundle();
+  }
+
+  const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    const snapshot = await getManifestSnapshot();
+    if (!snapshot.ok) {
+      response.writeHead(500, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: snapshot.error }));
+      return;
+    }
+    const { manifest, appOrigin, cors, manifestJson } = snapshot;
+    const send = (status: number, payload: unknown, type = "application/json") => {
+      response.writeHead(status, { "content-type": type, ...cors });
+      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
+    };
     const url = new URL(request.url ?? "/", "http://verso.local");
-    if (request.method === "OPTIONS") return send(204, "", "text/plain");
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, { "content-type": "text/plain", "content-length": "0", ...cors });
+      response.end();
+      return;
+    }
     if (request.method === "POST" && request.headers.origin !== appOrigin) {
       return send(403, { error: `Only ${appOrigin} may run commands` });
     }
 
     if (request.method === "GET" && url.pathname === "/verso.js") {
-      const file = path.join(ROOT, "dist", "verso.js");
-      if (!existsSync(file)) return send(404, "Run npm run build first", "text/plain");
-      return send(200, readFileSync(file, "utf8"), "text/javascript");
+      const content = await getBundle();
+      if (content === null) return send(404, "Run npm run build first", "text/plain");
+      response.writeHead(200, { "content-type": "text/javascript", "content-length": content.byteLength, ...cors });
+      response.end(content);
+      return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {
-      const { cwd: _cwd, ...rest } = manifest;
-      return send(200, {
-        ...rest,
-        items: rest.items.map(({ setup, actions, ...item }) => ({
-          ...item,
-          setup: setup && { id: setup.id, label: setup.label },
-          actions: actions.map(({ id, label }) => ({ id, label })),
-        })),
-      });
+      response.writeHead(200, { "content-type": "application/json", "content-length": manifestJson.byteLength, ...cors });
+      response.end(manifestJson);
+      return;
     }
     const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
     if (request.method === "GET" && evidence) {
@@ -144,7 +363,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       if (!source) return send(404, { error: "No such evidence source" });
       const offset = Number(url.searchParams.get("offset") ?? "-1");
       const file = path.resolve(baseDir, source.file);
-      if (offset < 0) return send(200, { offset: existsSync(file) ? statSync(file).size : 0, entries: [] });
+      if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
       return send(200, await readEvidence(file, source.match, offset));
     }
     const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
@@ -163,6 +382,33 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     }
     send(404, { error: "Not found" });
   });
+
+  server.on("listening", () => {
+    startManifestWatcher();
+    startBundleWatcher();
+  });
+
+  server.on("close", () => {
+    closed = true;
+    if (manifestDebounceTimer) {
+      clearTimeout(manifestDebounceTimer);
+      manifestDebounceTimer = null;
+    }
+    if (bundleDebounceTimer) {
+      clearTimeout(bundleDebounceTimer);
+      bundleDebounceTimer = null;
+    }
+    if (manifestWatcher) {
+      manifestWatcher.close();
+      manifestWatcher = null;
+    }
+    if (bundleWatcher) {
+      bundleWatcher.close();
+      bundleWatcher = null;
+    }
+  });
+
+  return server;
 }
 
 function arg(name: string, fallback?: string): string {

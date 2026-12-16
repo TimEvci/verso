@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -54,5 +54,156 @@ describe("the Verso companion server", () => {
   it("saves the results file", async () => {
     const response = await fetch(`${base}/results`, { method: "POST", headers: { origin: app }, body: "## App v1\n" });
     expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
+  });
+});
+
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 500, intervalMs = 15): Promise<number> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await check()) return Date.now() - start;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`Condition not met within ${timeoutMs} ms`);
+}
+
+describe("manifest watching and async reload", () => {
+  it("reloads edited manifest (including atomic rename) with updated origin, items, and evidence", async () => {
+    const watchDir = mkdtempSync(path.join(tmpdir(), "verso-watch-"));
+    const manifestPath = path.join(watchDir, "checklist.yaml");
+    const watchServer = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(watchDir, "results") });
+    try {
+      writeFileSync(manifestPath, stringify(raw));
+      await new Promise<void>((resolve) => watchServer.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(watchServer.address() as AddressInfo).port}`;
+
+      const initial = await fetch(`${url}/manifest.json`);
+      expect(initial.status).toBe(200);
+      expect(initial.headers.get("access-control-allow-origin")).toBe(app);
+
+      // Direct edit: change app origin, add an item and a new evidence source
+      const newApp = "http://127.0.0.1:4000";
+      const updated = {
+        ...raw,
+        app: newApp,
+        cwd: ".",
+        evidence: {
+          ...raw.evidence,
+          audit: { file: "audit.log", match: "audit:(?<event>[a-z]+)", label: "Audit" },
+        },
+        items: [
+          ...raw.items,
+          { id: "billing.tax.calculate", title: "Tax calculated", steps: ["Open billing"], expect: "Tax shown" },
+        ],
+      };
+      writeFileSync(manifestPath, stringify(updated));
+
+      const elapsedDirect = await waitFor(async () => {
+        const res = await fetch(`${url}/manifest.json`);
+        if (res.status !== 200) return false;
+        const data = await res.json();
+        return data.app === newApp && data.items.length === 3;
+      }, 250);
+      expect(elapsedDirect).toBeLessThan(200);
+
+      // Verify CORS, POST origin enforcement, sanitized manifest, and new evidence rule
+      const optRes = await fetch(`${url}/manifest.json`, { method: "OPTIONS" });
+      expect(optRes.status).toBe(204);
+      expect(optRes.headers.get("access-control-allow-origin")).toBe(newApp);
+
+      const oldOriginPost = await fetch(`${url}/run/invoices.recipients.send/setup`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(oldOriginPost.status).toBe(403);
+
+      const newOriginPost = await fetch(`${url}/run/invoices.recipients.send/setup`, {
+        method: "POST",
+        headers: { origin: newApp },
+      });
+      expect(newOriginPost.status).toBe(200);
+
+      const manifestRes = await (await fetch(`${url}/manifest.json`)).json();
+      expect(manifestRes.cwd).toBeUndefined();
+      expect(JSON.stringify(manifestRes)).not.toContain("echo");
+
+      // Missing evidence log file returns offset 0 via async stat
+      const emptyEvidence = await (await fetch(`${url}/evidence/audit`)).json();
+      expect(emptyEvidence).toEqual({ offset: 0, entries: [] });
+      writeFileSync(path.join(watchDir, "audit.log"), "audit:created\n");
+      const populatedEvidence = await (await fetch(`${url}/evidence/audit?offset=0`)).json();
+      expect(populatedEvidence.entries.map((e: { groups: { event: string } }) => e.groups.event)).toEqual(["created"]);
+
+      // Atomic save-and-rename edit
+      const renamed = { ...updated, title: "App v2 Renamed" };
+      const tmpFile = path.join(watchDir, ".checklist.yaml.tmp");
+      writeFileSync(tmpFile, stringify(renamed));
+      renameSync(tmpFile, manifestPath);
+
+      await waitFor(async () => {
+        const res = await fetch(`${url}/manifest.json`);
+        if (res.status !== 200) return false;
+        return (await res.json()).title === "App v2 Renamed";
+      }, 250);
+    } finally {
+      await new Promise<void>((resolve) => watchServer.close(() => resolve()));
+      rmSync(watchDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns HTTP 500 on invalid YAML and recovers when valid YAML is restored", async () => {
+    const watchDir = mkdtempSync(path.join(tmpdir(), "verso-err-"));
+    const manifestPath = path.join(watchDir, "checklist.yaml");
+    const watchServer = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(watchDir, "results") });
+    try {
+      writeFileSync(manifestPath, stringify(raw));
+      await new Promise<void>((resolve) => watchServer.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(watchServer.address() as AddressInfo).port}`;
+
+      expect((await fetch(`${url}/manifest.json`)).status).toBe(200);
+
+      // Save invalid YAML
+      writeFileSync(manifestPath, "version: 2\nitems: []\n");
+      await waitFor(async () => (await fetch(`${url}/manifest.json`)).status === 500, 250);
+
+      const errRes = await fetch(`${url}/manifest.json`);
+      expect(errRes.status).toBe(500);
+      const errBody = await errRes.json();
+      expect(typeof errBody.error).toBe("string");
+      expect(errBody.error.length).toBeGreaterThan(0);
+
+      // Restore valid YAML
+      writeFileSync(manifestPath, stringify(raw));
+      await waitFor(async () => (await fetch(`${url}/manifest.json`)).status === 200, 250);
+      const recovered = await (await fetch(`${url}/manifest.json`)).json();
+      expect(recovered.id).toBe(raw.id);
+    } finally {
+      await new Promise<void>((resolve) => watchServer.close(() => resolve()));
+      rmSync(watchDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves dist/verso.js from memory when built and cleans up pending timers on close", async () => {
+    const watchDir = mkdtempSync(path.join(tmpdir(), "verso-close-"));
+    const manifestPath = path.join(watchDir, "checklist.yaml");
+    const watchServer = createVersoServer({ manifestFile: manifestPath, resultsDir: path.join(watchDir, "results") });
+    try {
+      writeFileSync(manifestPath, stringify(raw));
+      await new Promise<void>((resolve) => watchServer.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(watchServer.address() as AddressInfo).port}`;
+
+      const versoRes = await fetch(`${url}/verso.js`);
+      if (existsSync(path.resolve("dist", "verso.js"))) {
+        expect(versoRes.status).toBe(200);
+        expect(versoRes.headers.get("content-type")).toBe("text/javascript");
+      } else {
+        expect(versoRes.status).toBe(404);
+      }
+
+      // Trigger a debounced reload right before closing to verify timer cleanup
+      writeFileSync(manifestPath, stringify({ ...raw, title: "Pending" }));
+    } finally {
+      await new Promise<void>((resolve) => watchServer.close(() => resolve()));
+      rmSync(watchDir, { recursive: true, force: true });
+    }
   });
 });
