@@ -119,6 +119,24 @@ export interface ServeOptions {
   resultsDir: string;
 }
 
+export function resolveResultsFile(resultsDir: string, manifestId: string): string | null {
+  if (!manifestId || manifestId.includes("\0")) return null;
+  const resolvedResultsDir = path.resolve(resultsDir);
+  const file = path.resolve(resolvedResultsDir, `${manifestId}.md`);
+  const relative = path.relative(resolvedResultsDir, file);
+  if (
+    relative === "" ||
+    relative.startsWith("..") ||
+    path.isAbsolute(relative) ||
+    relative.includes("/") ||
+    relative.includes("\\") ||
+    relative.includes(path.sep)
+  ) {
+    return null;
+  }
+  return file;
+}
+
 export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
   return createServer(async (request: IncomingMessage, response: ServerResponse) => {
@@ -180,6 +198,8 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
     }
     if (request.method === "POST" && url.pathname === "/results") {
+      const file = resolveResultsFile(resultsDir, manifest.id);
+      if (!file) return send(400, { error: "Invalid results file path" });
       let markdown: string;
       try {
         markdown = await body(request, MAX_RESULTS_BYTES);
@@ -191,8 +211,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
         }
         throw error;
       }
-      await mkdir(resultsDir, { recursive: true });
-      const file = path.join(resultsDir, `${manifest.id}.md`);
+      await mkdir(path.resolve(resultsDir), { recursive: true });
       await writeFile(file, markdown);
       return send(200, { file });
     }
