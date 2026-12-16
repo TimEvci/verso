@@ -232,7 +232,8 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
         markdown = await body(request, MAX_RESULTS_BYTES);
       } catch (error) {
         if (error instanceof PayloadTooLargeError) {
-          response.writeHead(413, { "content-type": "application/json", connection: "close", ...cors });
+          request.resume();
+          response.writeHead(413, { "content-type": "application/json", ...cors });
           response.end(JSON.stringify({ error: "Payload too large" }));
           return;
         }
