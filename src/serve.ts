@@ -65,8 +65,7 @@ interface BundleSnapshot {
   etag: string;
 }
 
-const sameStat = (a: FileStatKey, b: FileStatKey) =>
-  a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+const sameStat = (a: FileStatKey, b: FileStatKey) => a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
 
 const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
@@ -486,7 +485,13 @@ export function createVersoServer({
       let closed = false;
       const watchers = new Map<
         string,
-        { watcher?: FSWatcher; timer?: ReturnType<typeof setTimeout>; attachGen: number; reading: boolean; pending: boolean }
+        {
+          watcher?: FSWatcher;
+          timer?: ReturnType<typeof setTimeout>;
+          attachGen: number;
+          reading: boolean;
+          pending: boolean;
+        }
       >();
 
       const cleanup = () => {
@@ -541,7 +546,11 @@ export function createVersoServer({
             }
             if (replaced || result.reset) {
               const unchangedEmpty =
-                !replaced && result.entries.length === 0 && result.offset === 0 && source.cursor === 0 && prevIno === undefined;
+                !replaced &&
+                result.entries.length === 0 &&
+                result.offset === 0 &&
+                source.cursor === 0 &&
+                prevIno === undefined;
               source.cursor = result.offset;
               source.ino = result.ino;
               if (!unchangedEmpty) {

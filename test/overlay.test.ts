@@ -1,8 +1,21 @@
 // @vitest-environment happy-dom
 // @vitest-environment-options { "url": "http://127.0.0.1:3000/" }
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Manifest } from "../src/manifest";
-import { ago, fill, hostAllowed, mount, ringGradient, safeNavUrl, VersoOverlay } from "../src/overlay";
+import { type Manifest, parseManifest } from "../src/manifest";
+import {
+  ago,
+  fill,
+  hostAllowed,
+  loadPrefs,
+  mount,
+  PREFS_KEY,
+  ringGradient,
+  safeNavUrl,
+  savePrefs,
+  VersoOverlay,
+} from "../src/overlay";
+import { castVote, type Records } from "../src/results";
+import { hash, raw } from "./fixtures";
 
 if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
 
@@ -70,7 +83,74 @@ function pressKey(target: EventTarget, key: string, extra: KeyboardEventInit = {
   return event;
 }
 
+const now = new Date("2026-12-16T12:00:00Z");
+const manifest = parseManifest({ ...raw, app: location.origin }, hash);
+const [money, plain] = manifest.items as [(typeof manifest.items)[0], (typeof manifest.items)[0]];
+
+const mounted: VersoOverlay[] = [];
+
+async function mountOverlay(options: { records: Records; current?: number; detail?: boolean }) {
+  localStorage.setItem(
+    `verso:${manifest.id}`,
+    JSON.stringify({
+      records: options.records,
+      vars: {},
+      offsets: {},
+      current: options.current ?? 0,
+      detail: options.detail ?? false,
+    }),
+  );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string | URL) => {
+      const target = String(url);
+      if (target.endsWith("/manifest.json")) return { json: async () => manifest };
+      return { json: async () => ({ offset: 0, entries: [] }) };
+    }),
+  );
+  if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
+  const el = document.createElement("verso-overlay") as VersoOverlay;
+  el.setAttribute("server", "http://127.0.0.1:4173");
+  mounted.push(el);
+  await el.connectedCallback();
+  return el;
+}
+
+afterEach(() => {
+  while (mounted.length) mounted.pop()?.disconnectedCallback();
+  document.body.innerHTML = "";
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
 describe("the overlay", () => {
+  afterEach(() => {
+    document.querySelector("verso-overlay")?.remove();
+    localStorage.clear();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function mountHelpOverlay() {
+    (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
+    const proto = HTMLElement.prototype as HTMLElement & { showPopover?: () => void; hidePopover?: () => void };
+    proto.showPopover ??= () => {};
+    proto.hidePopover ??= () => {};
+    const manifest = parseManifest({ ...raw, items: raw.items.map((item) => ({ ...item, evidence: [] })) }, hash);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(manifest), { headers: { "content-type": "application/json" } })),
+    );
+    mount("http://127.0.0.1:4870");
+    const overlay = document.querySelector("verso-overlay") as VersoOverlay;
+    await vi.waitFor(() => {
+      expect(overlay.shadowRoot?.querySelector('button[data-do="help"]')).toBeTruthy();
+    });
+    const drawer = overlay.shadowRoot?.querySelector("ui-drawer") as (HTMLElement & { open: boolean }) | null;
+    if (drawer) drawer.open = true;
+    return overlay;
+  }
+
   it.each(["127.0.0.1", "localhost", "macbook.local"])("starts on the local host %s", (host) => {
     expect(hostAllowed(host)).toBe(true);
   });
@@ -92,7 +172,9 @@ describe("the overlay", () => {
 
   it("allows safe relative and http/https URLs in safeNavUrl", () => {
     expect(safeNavUrl("/orders/42?a=1#top", "http://127.0.0.1:3000")).toBe("/orders/42?a=1#top");
-    expect(safeNavUrl("http://127.0.0.1:3000/orders/42", "http://127.0.0.1:3000")).toBe("http://127.0.0.1:3000/orders/42");
+    expect(safeNavUrl("http://127.0.0.1:3000/orders/42", "http://127.0.0.1:3000")).toBe(
+      "http://127.0.0.1:3000/orders/42",
+    );
     expect(safeNavUrl("https://example.com/path", "http://127.0.0.1:3000")).toBe("https://example.com/path");
   });
 
@@ -114,7 +196,13 @@ describe("the overlay", () => {
 
   it("escapes attribute quotes and blocks unsafe URLs when rendering and navigating", () => {
     if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
-    const el = document.createElement("verso-overlay") as any;
+    const el = document.createElement("verso-overlay") as unknown as {
+      manifest: Manifest;
+      saved: Record<string, unknown> & { current: number };
+      shadowRoot: ShadowRoot;
+      render(): void;
+      navigate(url: string): void;
+    };
     const manifest: Manifest = {
       version: 1,
       id: "xss-test",
@@ -190,7 +278,9 @@ describe("the overlay", () => {
     expect(ringGradient({ passed: 3, failed: 1, skipped: 1, total: 6 })).toBe(
       "conic-gradient(var(--pass) 0.0deg 180.0deg, var(--fail) 180.0deg 240.0deg, var(--skip) 240.0deg 300.0deg, var(--ring-track) 300.0deg 360deg)",
     );
-    expect(ringGradient({ passed: 0, failed: 0, skipped: 0, total: 0 })).toBe("conic-gradient(var(--ring-track) 0.0deg 360deg)");
+    expect(ringGradient({ passed: 0, failed: 0, skipped: 0, total: 0 })).toBe(
+      "conic-gradient(var(--ring-track) 0.0deg 360deg)",
+    );
   });
 
   it.each([
@@ -198,8 +288,199 @@ describe("the overlay", () => {
     [5 * 60, "5 min ago"],
     [3 * 3600, "3 h ago"],
   ])("says a vote %i seconds old is %s", (seconds, text) => {
-    const now = new Date("2026-12-16T12:00:00Z");
     expect(ago(new Date(now.getTime() - seconds * 1000).toISOString(), now)).toBe(text);
+  });
+
+  it("persists single-key shortcut preference globally and degrades safely when storage fails", () => {
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+
+    savePrefs({ singleKeyShortcuts: false });
+    expect(localStorage.getItem(PREFS_KEY)).toBe(JSON.stringify({ singleKeyShortcuts: false }));
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: false });
+
+    localStorage.setItem(PREFS_KEY, "{not-valid-json");
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+    expect(() => savePrefs({ singleKeyShortcuts: false })).not.toThrow();
+  });
+
+  it("renders help as a focusable region, manages focus transitions, and does not block arrow keys", async () => {
+    const overlay = await mountHelpOverlay();
+    const root = overlay.shadowRoot as ShadowRoot;
+
+    const helpButton = root.querySelector<HTMLButtonElement>('button[data-do="help"]')!;
+    helpButton.click();
+
+    const help = root.querySelector<HTMLElement>("section.help[data-help]");
+    expect(help).toBeTruthy();
+    expect(help?.getAttribute("tabindex")).toBe("0");
+    expect(help?.getAttribute("aria-label")).toBe("Keyboard shortcuts");
+    expect(root.activeElement).toBe(help);
+
+    const arrowDown = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      code: "ArrowDown",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    help!.dispatchEvent(arrowDown);
+    expect(arrowDown.defaultPrevented).toBe(false);
+
+    // Background re-render keeps focus on the help region.
+    (overlay as unknown as { render(): void }).render();
+    expect(root.activeElement).toBe(root.querySelector("section.help[data-help]"));
+
+    // Escape closes help and restores focus to the current row.
+    const escapeEvent = new KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    root.querySelector("section.help[data-help]")!.dispatchEvent(escapeEvent);
+    expect(escapeEvent.defaultPrevented).toBe(true);
+    expect(root.querySelector("section.help")).toBeNull();
+    expect(root.activeElement).toBe(root.querySelector('[data-row="0"]'));
+
+    // ? toggles help open and closed, restoring focus on close.
+    const openHelp = new KeyboardEvent("keydown", {
+      key: "?",
+      code: "Slash",
+      shiftKey: true,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    root.querySelector('[data-row="0"]')!.dispatchEvent(openHelp);
+    expect(openHelp.defaultPrevented).toBe(true);
+    expect(root.activeElement).toBe(root.querySelector("section.help[data-help]"));
+
+    const closeHelp = new KeyboardEvent("keydown", {
+      key: "?",
+      code: "Slash",
+      shiftKey: true,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    root.querySelector("section.help[data-help]")!.dispatchEvent(closeHelp);
+    expect(closeHelp.defaultPrevented).toBe(true);
+    expect(root.querySelector("section.help")).toBeNull();
+    expect(root.activeElement).toBe(root.querySelector('[data-row="0"]'));
+
+    // Opening help from detail view and closing via Escape restores focus to [data-detail].
+    root.querySelector<HTMLButtonElement>('[data-row="0"]')!.click();
+    expect(root.activeElement).toBe(root.querySelector("[data-detail]"));
+    root.querySelector("[data-detail]")!.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "?",
+        code: "Slash",
+        shiftKey: true,
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(root.activeElement).toBe(root.querySelector("section.help[data-help]"));
+    root.querySelector("section.help[data-help]")!.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      }),
+    );
+    expect(root.activeElement).toBe(root.querySelector("[data-detail]"));
+  });
+
+  it("renders blocked fail status across banner, launcher, header, segments, and rows when a money item is skipped", async () => {
+    let records = castVote({}, money, "skip", undefined, now);
+    records = castVote(records, plain, "pass", undefined, now);
+    const el = await mountOverlay({ records });
+    const root = el.shadowRoot as ShadowRoot;
+
+    const finished = root.querySelector(".finished");
+    expect(finished?.className).toBe("finished fail");
+    expect(finished?.querySelector(".status.fail path")?.getAttribute("d")).toBe("M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4");
+    expect(finished?.querySelector("strong")?.textContent).toBe("Release blocked: 1 blocking skip");
+
+    const launcher = root.querySelector("[data-launcher]");
+    expect(launcher?.className).toBe("launcher fail done");
+    expect(launcher?.querySelector(".ring-core path")?.getAttribute("d")).toBe("M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4");
+
+    const sub = root.querySelector(".sub");
+    expect(sub?.querySelector(".dot.fail")).not.toBeNull();
+    expect(sub?.textContent).toContain("2 of 2 checked · 1 blocking skip");
+
+    const segments = root.querySelectorAll(".seg");
+    expect(segments[0]?.className).toBe("seg skip blocked");
+    expect(segments[1]?.className).toBe("seg pass");
+
+    const blockedRow = root.querySelector('[data-row="0"]');
+    expect(blockedRow?.classList.contains("skip")).toBe(true);
+    expect(blockedRow?.classList.contains("blocked")).toBe(true);
+    expect(blockedRow?.querySelector(".status.skip.blocked")).not.toBeNull();
+    expect(blockedRow?.querySelector(".row-note")?.textContent).toBe("Skip blocks the release");
+  });
+
+  it("renders blocking skip verdict banner and dedicated warning span in detail view", async () => {
+    const records = castVote({}, money, "skip", undefined, now);
+    const el = await mountOverlay({ records, current: 0, detail: true });
+    const root = el.shadowRoot as ShadowRoot;
+
+    const verdict = root.querySelector(".verdict");
+    expect(verdict?.className).toBe("verdict skip blocked");
+    expect(verdict?.querySelector(".status.skip.blocked")).not.toBeNull();
+    expect(verdict?.textContent).toContain("This skip blocks the release.");
+
+    const warn = root.querySelector(".dock .foot .foot-warn");
+    expect(warn?.textContent).toBe("A skip here blocks the release");
+    expect(root.querySelector(".dock .foot .foot-hint")).toBeNull();
+  });
+
+  it("renders keyboard hint span in detail footer for non-blocking items", async () => {
+    const records = castVote({}, plain, "skip", undefined, now);
+    const el = await mountOverlay({ records, current: 1, detail: true });
+    const root = el.shadowRoot as ShadowRoot;
+
+    expect(root.querySelector(".verdict")?.className).toBe("verdict skip");
+    expect(root.querySelector(".dock .foot .foot-warn")).toBeNull();
+    expect(root.querySelector(".dock .foot .foot-hint")).not.toBeNull();
+  });
+
+  it("shows both failed and blocking skip counts in banner and header when both occur", async () => {
+    let records = castVote({}, money, "skip", undefined, now);
+    records = castVote(records, plain, "fail", "payout missing", now);
+    const el = await mountOverlay({ records });
+    const root = el.shadowRoot as ShadowRoot;
+
+    expect(root.querySelector(".finished strong")?.textContent).toBe("Release blocked: 1 failed, 1 blocking skip");
+    expect(root.querySelector(".sub")?.textContent).toContain("2 of 2 checked · 1 failed · 1 blocking skip");
+  });
+
+  it("renders green Ready to release banner and pass icon when all checks pass or only plain items are skipped", async () => {
+    let records = castVote({}, money, "pass", undefined, now);
+    records = castVote(records, plain, "skip", undefined, now);
+    const el = await mountOverlay({ records });
+    const root = el.shadowRoot as ShadowRoot;
+
+    const finished = root.querySelector(".finished");
+    expect(finished?.className).toBe("finished pass");
+    expect(finished?.querySelector("strong")?.textContent).toBe("Ready to release");
+
+    const launcher = root.querySelector("[data-launcher]");
+    expect(launcher?.className).toBe("launcher pass done");
+    expect(launcher?.querySelector(".ring-core path")?.getAttribute("d")).toBe("M4.2 7.2l1.9 1.9 3.7-3.9");
   });
 });
 
@@ -209,10 +490,10 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
   let clipboardWrite: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    HTMLElement.prototype.showPopover = function () {};
-    HTMLElement.prototype.hidePopover = function () {};
+    HTMLElement.prototype.showPopover = () => {};
+    HTMLElement.prototype.hidePopover = () => {};
     Element.prototype.getAnimations = () => [];
-    Element.prototype.scrollIntoView = function () {};
+    Element.prototype.scrollIntoView = () => {};
     (window as unknown as { happyDOM?: { setURL(url: string): void } }).happyDOM?.setURL("http://localhost:3000/");
     localStorage.clear();
     document.body.innerHTML = "";
@@ -225,7 +506,12 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
       const url = String(input);
       if (url.endsWith("/manifest.json")) return jsonResponse(MANIFEST);
       if (url.includes("/run/first-check/seed")) {
-        return jsonResponse({ code: 0, stdout: "seeded", stderr: "", json: { vars: { brand: "Acme" }, start: "/acme" } });
+        return jsonResponse({
+          code: 0,
+          stdout: "seeded",
+          stderr: "",
+          json: { vars: { brand: "Acme" }, start: "/acme" },
+        });
       }
       if (url.includes("/run/first-check/ping")) {
         return jsonResponse({ code: 0, stdout: "pong", stderr: "" });
@@ -595,8 +881,16 @@ describe("VersoOverlay SSE lifecycle", () => {
     const stream = MockEventSource.instances[0];
     expect(stream.url).toBe("http://127.0.0.1:4870/evidence/stream?source=webhooks%3A100&source=orders%3A200");
 
-    stream.emit("snapshot", { source: "orders", offset: 250, entries: [{ line: 0, text: "order 1", groups: { id: "1" } }] });
-    stream.emit("append", { source: "orders", offset: 310, entries: [{ line: 1, text: "order 2", groups: { id: "2" } }] });
+    stream.emit("snapshot", {
+      source: "orders",
+      offset: 250,
+      entries: [{ line: 0, text: "order 1", groups: { id: "1" } }],
+    });
+    stream.emit("append", {
+      source: "orders",
+      offset: 310,
+      entries: [{ line: 1, text: "order 2", groups: { id: "2" } }],
+    });
 
     const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
     expect(panel.textContent).toContain("1");
@@ -607,8 +901,14 @@ describe("VersoOverlay SSE lifecycle", () => {
     expect(saved.offsets).toEqual({ "item.multi:webhooks": 100, "item.multi:orders": 200 });
 
     // Reset replaces stale entries without duplicating
-    stream.emit("reset", { source: "orders", offset: 40, entries: [{ line: 0, text: "order 99", groups: { id: "99" } }] });
-    const orderItems = [...(el.shadowRoot?.querySelectorAll("[data-evidence] .source:nth-child(2) li") ?? [])].map((li) => li.textContent);
+    stream.emit("reset", {
+      source: "orders",
+      offset: 40,
+      entries: [{ line: 0, text: "order 99", groups: { id: "99" } }],
+    });
+    const orderItems = [...(el.shadowRoot?.querySelectorAll("[data-evidence] .source:nth-child(2) li") ?? [])].map(
+      (li) => li.textContent,
+    );
     expect(orderItems).toEqual(["99"]);
 
     // Reset to empty clears to waiting state and skips DOM rewrite when already empty
@@ -664,13 +964,14 @@ describe("VersoOverlay SSE lifecycle", () => {
   });
 
   it("updates saved mark offsets, clears displayed entries, and reconnects on Clear (markEvidence)", async () => {
-    const { el } = setupOverlay(
-      { "item.multi:webhooks": 10, "item.multi:orders": 20 },
-      { webhooks: 500, orders: 600 },
-    );
+    const { el } = setupOverlay({ "item.multi:webhooks": 10, "item.multi:orders": 20 }, { webhooks: 500, orders: 600 });
     await flushMicrotasks();
     const firstStream = MockEventSource.instances[0];
-    firstStream.emit("snapshot", { source: "orders", offset: 600, entries: [{ line: 0, text: "order 7", groups: { id: "7" } }] });
+    firstStream.emit("snapshot", {
+      source: "orders",
+      offset: 600,
+      entries: [{ line: 0, text: "order 7", groups: { id: "7" } }],
+    });
     expect(el.shadowRoot?.querySelector("[data-evidence]")?.textContent).toContain("7");
 
     el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="mark"]')?.click();

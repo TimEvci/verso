@@ -207,7 +207,12 @@ class Parser {
     let set: CharSet = EMPTY_SET;
     let prevCode: number | undefined;
     while (this.pos < this.pattern.length && this.peek() !== "]") {
-      if (this.peek() === "-" && prevCode !== undefined && this.pos + 1 < this.pattern.length && this.pattern[this.pos + 1] !== "]") {
+      if (
+        this.peek() === "-" &&
+        prevCode !== undefined &&
+        this.pos + 1 < this.pattern.length &&
+        this.pattern[this.pos + 1] !== "]"
+      ) {
         this.pos++; // '-'
         const end = this.parseClassElement();
         if (end.code !== undefined) {
