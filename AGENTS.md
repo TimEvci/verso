@@ -1,6 +1,6 @@
 # Verso
 
-- Check command: `pnpm check` (includes TypeScript type checking, Biome linting and formatting, Vitest tests, esbuild bundling, and skill verification). CI runs it on every push and PR.
+- Check command: `pnpm check` (includes TypeScript type checking, Biome linting and formatting, Vitest tests, esbuild bundling, and skill verification). CI runs it on every PR and on pushes to `main`.
 - Lint and format locally: `pnpm lint` (`biome check .`) and `pnpm format` (`biome check --write .`).
 - Pre-commit hook: `.githooks/pre-commit` runs `npm run typecheck` and `python3 .agents/verify-skills.py` before each commit. `pnpm install` (or `npm install`) activates it automatically via the `prepare` script, or run `git config core.hooksPath .githooks` manually. Run `pnpm check` for full local parity with CI (which also runs linting, tests, and build).
 - `private: true` stays in `package.json`. Publishing to npm and the license are the owner's open decisions.
