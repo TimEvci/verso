@@ -30,33 +30,38 @@ export interface KeyContext {
   open: boolean;
   inOverlay: boolean;
   inNote: boolean;
+  singleKeyShortcuts?: boolean;
 }
 
-export const SHORTCUTS: [keys: string[], label: string][] = [
+export const SHORTCUTS: [keys: string[], label: string, singleKey?: boolean][] = [
   [["⌥", "V"], "Open or close Verso"],
   [["↵"], "Open the selected check"],
-  [["1–9"], "Open a check"],
-  [["J"], "Next check"],
-  [["K"], "Previous check"],
-  [["P"], "Pass"],
-  [["F"], "Fail (write a note first)"],
-  [["S"], "Skip"],
-  [["R"], "Create the start state"],
-  [["A"], "Run the check's action"],
-  [["O"], "Open the start page"],
-  [["C"], "Copy results"],
-  [["E"], "Save results to a file"],
+  [["1–9"], "Open a check", true],
+  [["J"], "Next check", true],
+  [["K"], "Previous check", true],
+  [["P"], "Pass", true],
+  [["F"], "Fail (write a note first)", true],
+  [["S"], "Skip", true],
+  [["R"], "Create the start state", true],
+  [["A"], "Run the check's action", true],
+  [["O"], "Open the start page", true],
+  [["C"], "Copy results", true],
+  [["E"], "Save results to a file", true],
   [["⌘", "↵"], "Fail with the note"],
   [["Esc"], "Leave the note, go back to the list, or close"],
-  [["?"], "Show shortcuts"],
+  [["?"], "Show shortcuts", true],
 ];
+
+const SPECIAL_KEYS: { [key: string]: KeyAction } = {
+  arrowdown: { type: "next" },
+  arrowup: { type: "prev" },
+  arrowright: { type: "details" },
+  escape: { type: "close" },
+};
 
 const LETTERS: { [key: string]: KeyAction } = {
   j: { type: "next" },
-  arrowdown: { type: "next" },
   k: { type: "prev" },
-  arrowup: { type: "prev" },
-  arrowright: { type: "details" },
   l: { type: "details" },
   p: { type: "vote", vote: "pass" },
   f: { type: "vote", vote: "fail" },
@@ -67,7 +72,6 @@ const LETTERS: { [key: string]: KeyAction } = {
   c: { type: "copy" },
   e: { type: "save" },
   "?": { type: "help" },
-  escape: { type: "close" },
 };
 
 export function keyAction(input: KeyInput, context: KeyContext): KeyAction | undefined {
@@ -80,6 +84,9 @@ export function keyAction(input: KeyInput, context: KeyContext): KeyAction | und
     return undefined;
   }
   if (!context.inOverlay || command || input.altKey) return undefined;
+  const lowered = input.key.toLowerCase();
+  if (SPECIAL_KEYS[lowered]) return SPECIAL_KEYS[lowered];
+  if (context.singleKeyShortcuts === false) return undefined;
   if (/^[1-9]$/.test(input.key)) return { type: "jump", index: Number(input.key) - 1 };
-  return LETTERS[input.key.toLowerCase()];
+  return LETTERS[lowered];
 }

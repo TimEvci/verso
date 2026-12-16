@@ -1,8 +1,13 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from "vitest";
-import { ago, fill, hostAllowed, ringGradient } from "../src/overlay";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ago, fill, hostAllowed, loadPrefs, PREFS_KEY, ringGradient, savePrefs } from "../src/overlay";
 
 describe("the overlay", () => {
+  afterEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
   it.each(["127.0.0.1", "localhost", "macbook.local"])("starts on the local host %s", (host) => {
     expect(hostAllowed(host)).toBe(true);
   });
@@ -31,5 +36,25 @@ describe("the overlay", () => {
   ])("says a vote %i seconds old is %s", (seconds, text) => {
     const now = new Date("2026-12-16T12:00:00Z");
     expect(ago(new Date(now.getTime() - seconds * 1000).toISOString(), now)).toBe(text);
+  });
+
+  it("persists single-key shortcut preference globally and degrades safely when storage fails", () => {
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+
+    savePrefs({ singleKeyShortcuts: false });
+    expect(localStorage.getItem(PREFS_KEY)).toBe(JSON.stringify({ singleKeyShortcuts: false }));
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: false });
+
+    localStorage.setItem(PREFS_KEY, "{not-valid-json");
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    expect(loadPrefs()).toEqual({ singleKeyShortcuts: true });
+    expect(() => savePrefs({ singleKeyShortcuts: false })).not.toThrow();
   });
 });
