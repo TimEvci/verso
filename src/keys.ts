@@ -30,6 +30,8 @@ export interface KeyContext {
   open: boolean;
   inOverlay: boolean;
   inNote: boolean;
+  inList?: boolean;
+  onControl?: boolean;
 }
 
 export const SHORTCUTS: [keys: string[], label: string][] = [
@@ -80,6 +82,7 @@ export function keyAction(input: KeyInput, context: KeyContext): KeyAction | und
     return undefined;
   }
   if (!context.inOverlay || command || input.altKey) return undefined;
+  if (input.key === "Enter") return context.inList && !context.onControl ? { type: "details" } : undefined;
   if (/^[1-9]$/.test(input.key)) return { type: "jump", index: Number(input.key) - 1 };
   return LETTERS[input.key.toLowerCase()];
 }

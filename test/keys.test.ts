@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { type KeyContext, keyAction } from "../src/keys";
 
-const key = (key: string, extra: Partial<{ code: string; altKey: boolean; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }> = {}) => ({
+const key = (
+  key: string,
+  extra: Partial<{ code: string; altKey: boolean; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }> = {},
+) => ({
   key,
   code: extra.code ?? `Key${key.toUpperCase()}`,
   altKey: false,
@@ -59,7 +62,18 @@ describe("keyboard shortcuts", () => {
     const note = { ...panel, inNote: true };
     expect(keyAction(key("p"), note)).toBeUndefined();
     expect(keyAction(key("Escape"), note)).toEqual({ type: "leaveNote" });
+    expect(keyAction(key("Enter"), note)).toBeUndefined();
     expect(keyAction(key("Enter", { metaKey: true }), note)).toEqual({ type: "submitNote" });
     expect(keyAction(key("Enter", { ctrlKey: true }), note)).toEqual({ type: "submitNote" });
+  });
+
+  it("Enter opens the selected check in list view without hijacking other controls", () => {
+    const enter = key("Enter", { code: "Enter" });
+    expect(keyAction(enter, { ...panel, inList: true })).toEqual({ type: "details" });
+    expect(keyAction(enter, { ...panel, inList: true, onControl: false })).toEqual({ type: "details" });
+    expect(keyAction(enter, { ...panel, inList: true, onControl: true })).toBeUndefined();
+    expect(keyAction(enter, { ...panel, inList: false })).toBeUndefined();
+    expect(keyAction(enter, { open: true, inOverlay: false, inNote: false, inList: true })).toBeUndefined();
+    expect(keyAction(key("Enter", { code: "Enter", metaKey: true }), { ...panel, inList: true })).toBeUndefined();
   });
 });
