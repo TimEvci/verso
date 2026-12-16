@@ -5,6 +5,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { parse as parseYaml } from "yaml";
 import { findCommand, type Manifest, parseManifest } from "./manifest";
 import { validateEvidenceRegex } from "./regex";
@@ -59,6 +60,8 @@ interface ManifestSnapshot {
 interface BundleSnapshot {
   stat: FileStatKey;
   content: Buffer;
+  gzip: Buffer;
+  etag: string;
 }
 
 const sameStat = (a: FileStatKey, b: FileStatKey) =>
@@ -188,6 +191,21 @@ export interface ServeOptions {
   manifestFile: string;
   port: number;
   resultsDir: string;
+  bundleFile?: string;
+}
+
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  if (header.trim() === "*") return true;
+  return header
+    .split(",")
+    .map((part) => part.trim().replace(/^W\//, ""))
+    .includes(etag);
+}
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  const value = Array.isArray(header) ? header.join(",") : (header ?? "");
+  return /\bgzip\b/i.test(value);
 }
 
 export function resolveResultsFile(resultsDir: string, manifestId: string): string | null {
@@ -208,15 +226,17 @@ export function resolveResultsFile(resultsDir: string, manifestId: string): stri
   return file;
 }
 
-export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
+export function createVersoServer({
+  manifestFile,
+  resultsDir,
+  bundleFile = path.join(ROOT, "dist", "verso.js"),
+}: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
-  const bundleFile = path.join(ROOT, "dist", "verso.js");
-
   let cachedManifest: ManifestSnapshot | undefined;
   let inFlightManifest: { token: object; stat: FileStatKey; promise: Promise<ManifestSnapshot> } | undefined;
 
   let cachedBundle: BundleSnapshot | undefined;
-  let inFlightBundle: { token: object; stat: FileStatKey; promise: Promise<Buffer | undefined> } | undefined;
+  let inFlightBundle: { token: object; stat: FileStatKey; promise: Promise<BundleSnapshot | undefined> } | undefined;
 
   async function getManifestSnapshot(): Promise<ManifestSnapshot> {
     let info: FileStatKey;
@@ -267,7 +287,7 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     return promise;
   }
 
-  async function getBundle(): Promise<Buffer | undefined> {
+  async function getBundle(): Promise<BundleSnapshot | undefined> {
     let info: FileStatKey;
     try {
       const stats = await stat(bundleFile);
@@ -279,17 +299,19 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
       }
       throw error;
     }
-    if (cachedBundle && sameStat(cachedBundle.stat, info)) return cachedBundle.content;
+    if (cachedBundle && sameStat(cachedBundle.stat, info)) return cachedBundle;
     if (inFlightBundle && sameStat(inFlightBundle.stat, info)) return inFlightBundle.promise;
 
     const token = {};
     const promise = (async () => {
       try {
         const content = await readFile(bundleFile);
+        const etag = `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
+        const snapshot: BundleSnapshot = { stat: info, content, gzip: gzipSync(content), etag };
         if (inFlightBundle?.token === token) {
-          cachedBundle = { stat: info, content };
+          cachedBundle = snapshot;
         }
-        return content;
+        return snapshot;
       } catch (error) {
         if (isEnoent(error)) {
           cachedBundle = undefined;
@@ -335,8 +357,24 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     if (request.method === "GET" && url.pathname === "/verso.js") {
       const bundle = await getBundle();
       if (bundle === undefined) return send(404, "Run npm run build first", "text/plain");
-      response.writeHead(200, { "content-type": "text/javascript", "content-length": String(bundle.byteLength), ...cors });
-      response.end(bundle);
+      const headers: Record<string, string> = {
+        ...cors,
+        vary: "origin, accept-encoding",
+        "cache-control": "no-cache",
+        etag: bundle.etag,
+      };
+      if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
+        response.writeHead(304, headers);
+        response.end();
+        return;
+      }
+      const gzip = acceptsGzip(request.headers["accept-encoding"]);
+      const payload = gzip ? bundle.gzip : bundle.content;
+      headers["content-type"] = "text/javascript";
+      headers["content-length"] = String(payload.length);
+      if (gzip) headers["content-encoding"] = "gzip";
+      response.writeHead(200, headers);
+      response.end(payload);
       return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {

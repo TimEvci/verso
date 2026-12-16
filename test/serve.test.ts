@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdtempSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import http, { request as httpRequest } from "node:http";
 import { type AddressInfo, createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import * as manifestModule from "../src/manifest";
@@ -38,11 +39,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const dir = mkdtempSync(path.join(tmpdir(), "verso-"));
 const log = path.join(dir, "app.log");
-const server = createVersoServer({ manifestFile: path.join(dir, "checklist.yaml"), resultsDir: path.join(dir, "results") });
-let port = 0;
+const bundle = path.join(dir, "verso.js");
+const server = createVersoServer({
+  manifestFile: path.join(dir, "checklist.yaml"),
+  resultsDir: path.join(dir, "results"),
+  bundleFile: bundle,
+});
 let base = "";
+let port = 0;
 const app = "http://127.0.0.1:3000";
-const builtOverlay = path.resolve(import.meta.dirname, "..", "dist", "verso.js");
 
 function sendRaw(reqPath: string, options: { method?: string; host?: string | null; headers?: Record<string, string> } = {}) {
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -70,9 +75,21 @@ function sendRaw(reqPath: string, options: { method?: string; host?: string | nu
   });
 }
 
+function rawGet(urlPath: string, headers: Record<string, string> = {}) {
+  return new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+    const req = http.get({ hostname: "127.0.0.1", port, path: urlPath, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on("error", reject);
+  });
+}
+
 beforeAll(async () => {
   writeFileSync(path.join(dir, "checklist.yaml"), stringify(raw));
   writeFileSync(log, "boot\n");
+  writeFileSync(bundle, `console.log("verso bundle");\n`.repeat(100));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   port = (server.address() as AddressInfo).port;
   base = `http://127.0.0.1:${port}`;
@@ -113,6 +130,39 @@ describe("the Verso companion server", () => {
     const response = await fetch(`${base}/results`, { method: "POST", headers: { origin: app }, body: "## App v1\n" });
     expect(response.status).toBe(200);
     expect((await response.json()).file).toBe(path.join(dir, "results", "app-v1.md"));
+  });
+
+  it("serves /verso.js with ETag revalidation and gzip compression", async () => {
+    const plain = await rawGet("/verso.js", { "accept-encoding": "identity" });
+    expect(plain.status).toBe(200);
+    expect(plain.headers["content-type"]).toBe("text/javascript");
+    expect(plain.headers["content-encoding"]).toBeUndefined();
+    expect(plain.headers["cache-control"]).toBe("no-cache");
+    expect(plain.headers.etag).toMatch(/^"[0-9a-f]{16}"$/);
+    expect(plain.headers.vary).toContain("accept-encoding");
+
+    const gzipped = await rawGet("/verso.js", { "accept-encoding": "gzip" });
+    expect(gzipped.status).toBe(200);
+    expect(gzipped.headers["content-encoding"]).toBe("gzip");
+    expect(gzipped.headers.etag).toBe(plain.headers.etag);
+    expect(gzipped.body.length).toBeLessThan(plain.body.length);
+    expect(gunzipSync(gzipped.body).toString("utf8")).toBe(plain.body.toString("utf8"));
+
+    const notModified = await rawGet("/verso.js", {
+      "accept-encoding": "gzip",
+      "if-none-match": plain.headers.etag as string,
+    });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.etag).toBe(plain.headers.etag);
+    expect(notModified.headers["cache-control"]).toBe("no-cache");
+    expect(notModified.body.length).toBe(0);
+
+    const stale = await rawGet("/verso.js", {
+      "accept-encoding": "gzip",
+      "if-none-match": '"0000000000000000"',
+    });
+    expect(stale.status).toBe(200);
+    expect(stale.headers["content-encoding"]).toBe("gzip");
   });
 
   it("advances cursor incrementally and returns reset: false on idle polls", async () => {
@@ -327,11 +377,10 @@ describe("the Verso companion server", () => {
   });
 
   it("allows loopback Host headers", async () => {
-    const expectedOverlayStatus = existsSync(builtOverlay) ? 200 : 404;
     for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `LOCALHOST:${port}`, `[::1]:${port}`]) {
       expect((await sendRaw("/manifest.json", { host })).status).toBe(200);
       expect((await sendRaw("/evidence/emails?offset=0", { host })).status).toBe(200);
-      expect((await sendRaw("/verso.js", { host })).status).toBe(expectedOverlayStatus);
+      expect((await sendRaw("/verso.js", { host })).status).toBe(200);
     }
   });
 
