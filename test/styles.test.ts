@@ -43,6 +43,10 @@ describe("the overlay styles", () => {
     expect(rule(".vote")).toMatch(/background: var\(--control\)/);
   });
 
+  it("insets the help panel focus ring so the drawer does not clip it", () => {
+    expect(rule(".help:focus-visible")).toMatch(/outline-offset:\s*-2px/);
+  });
+
   it("keeps shared text and failure tokens at or above WCAG 2.2 AA 4.5:1 contrast across surfaces", () => {
     expect(lightBlock, "light :host block").toBeTruthy();
     expect(darkBlock, "dark :host block").toBeTruthy();

@@ -30,6 +30,7 @@ export interface KeyContext {
   open: boolean;
   inOverlay: boolean;
   inNote: boolean;
+  inHelp?: boolean;
   inList?: boolean;
   onControl?: boolean;
 }
@@ -82,6 +83,11 @@ export function keyAction(input: KeyInput, context: KeyContext): KeyAction | und
     return undefined;
   }
   if (!context.inOverlay || command || input.altKey) return undefined;
+  if (context.inHelp) {
+    if (input.key === "?") return { type: "help" };
+    if (input.key === "Escape") return { type: "close" };
+    return undefined;
+  }
   if (input.key === "Enter") return context.inList && !context.onControl ? { type: "details" } : undefined;
   if (/^[1-9]$/.test(input.key)) return { type: "jump", index: Number(input.key) - 1 };
   return LETTERS[input.key.toLowerCase()];

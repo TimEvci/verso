@@ -335,7 +335,7 @@ export class VersoOverlay extends HTMLElement {
       (node) => node instanceof HTMLElement && node.matches("button:not([data-row]), a[href]"),
     );
     const inList = !this.saved.detail && !this.help;
-    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote, inList, onControl });
+    const action = keyAction(event, { open: this.isOpen, inOverlay, inNote, inList, onControl, inHelp: this.help });
     if (!action) return;
     event.preventDefault();
     event.stopPropagation();
@@ -388,8 +388,7 @@ export class VersoOverlay extends HTMLElement {
       case "help":
         this.help = !this.help;
         this.render();
-        if (!this.help) this.focusCurrentRow();
-        return;
+        return this.focusCurrentRow();
     }
   }
 
@@ -736,7 +735,7 @@ export class VersoOverlay extends HTMLElement {
         `<li><span>${escapeHtml(label)}</span><span class="keys">${keys.map(kbd).join("")}</span></li>`,
     ).join("");
 
-    const helpView = `<section class="help" data-help tabindex="-1" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
+    const helpView = `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts"><h3>Keyboard</h3><ul>${helpRows}</ul><p class="hint">Shortcuts work while focus is in the panel. ${kbd("⌥")}${kbd("V")} works everywhere.</p></section>`;
 
     const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
       <footer class="foot list-foot">

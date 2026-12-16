@@ -67,6 +67,39 @@ describe("keyboard shortcuts", () => {
     expect(keyAction(key("Enter", { ctrlKey: true }), note)).toEqual({ type: "submitNote" });
   });
 
+  it("in help, ignores arrow and check shortcuts so native scrolling works, while keeping ?, Escape, and Alt+V", () => {
+    const help: KeyContext = { ...panel, inHelp: true };
+    for (const pressed of [
+      "ArrowDown",
+      "ArrowUp",
+      "ArrowRight",
+      "PageDown",
+      "PageUp",
+      "j",
+      "k",
+      "p",
+      "f",
+      "s",
+      "1",
+      "r",
+      "a",
+      "o",
+      "c",
+      "e",
+      "l",
+    ]) {
+      expect(keyAction(key(pressed), help)).toBeUndefined();
+    }
+    expect(keyAction(key("?"), help)).toEqual({ type: "help" });
+    expect(keyAction(key("Escape"), help)).toEqual({ type: "close" });
+    expect(keyAction(key("√", { code: "KeyV", altKey: true }), help)).toEqual({ type: "toggle" });
+    expect(keyAction(key("√", { code: "KeyV", altKey: true }), { ...help, inOverlay: false })).toEqual({
+      type: "toggle",
+    });
+    expect(keyAction(key("?"), { ...help, inOverlay: false })).toBeUndefined();
+    expect(keyAction(key("Escape"), { ...help, inOverlay: false })).toBeUndefined();
+  });
+
   it("Enter opens the selected check in list view without hijacking other controls", () => {
     const enter = key("Enter", { code: "Enter" });
     expect(keyAction(enter, { ...panel, inList: true })).toEqual({ type: "details" });
