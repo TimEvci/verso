@@ -140,7 +140,7 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .list { list-style: none; margin: 0; padding: 4px 8px 8px; overflow-y: auto; min-height: 0; }
 .list-foot { border-top: 1px solid var(--border); padding: 8px 12px 10px 16px; }
 .list-toast { margin: 0 12px 12px; }
-.detail:focus { outline: none; }
+.detail:focus, .help:focus { outline: none; }
 .back {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; margin-right: 2px;
   border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text-2);
