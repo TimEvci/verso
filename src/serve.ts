@@ -376,19 +376,20 @@ export function createVersoServer({
       response.end(JSON.stringify({ error: "Forbidden host" }));
       return;
     }
-    let cors: Record<string, string> = isLocalOrigin(request.headers.origin) ? corsHeaders(request.headers.origin) : {};
-    const send = (status: number, payload: unknown, type = "application/json") => {
-      response.writeHead(status, { "content-type": type, ...cors });
-      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
-    };
     let snapshot: ManifestSnapshot;
     try {
       snapshot = await getManifestSnapshot();
     } catch (error) {
-      return send(500, { error: (error as Error).message });
+      const errorCors = isLocalOrigin(request.headers.origin) ? corsHeaders(request.headers.origin) : {};
+      response.writeHead(500, { "content-type": "application/json", ...errorCors });
+      response.end(JSON.stringify({ error: (error as Error).message }));
+      return;
     }
-    const { manifest, appOrigin } = snapshot;
-    cors = snapshot.cors;
+    const { manifest, appOrigin, cors } = snapshot;
+    const send = (status: number, payload: unknown, type = "application/json") => {
+      response.writeHead(status, { "content-type": type, ...cors });
+      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
+    };
     const url = new URL(request.url ?? "/", "http://verso.local");
     if (request.method === "OPTIONS") return send(204, "", "text/plain");
     if (request.method === "POST" && request.headers.origin !== appOrigin) {
