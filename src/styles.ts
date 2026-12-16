@@ -11,11 +11,11 @@ export const overlayCss = `
   --text-2: #5b5f67;
   --text-3: #8a8e96;
   --control: #ffffff;
-  --control-edge: #d3d5da;
-  --control-strong: #b9bcc3;
+  --control-edge: #767a84;
+  --control-strong: #5b5f67;
   --control-press: #eceef1;
   --control-shadow: 0 1px 0 rgb(0 0 0 / .04), 0 1px 2px rgb(0 0 0 / .06);
-  --focus: #8a8e96;
+  --focus: #4a4e57;
   --soft: #eff0f2;
   --pass: #2f9e6a;
   --fail: #d9534f;
@@ -41,11 +41,11 @@ export const overlayCss = `
     --text-2: #a4a8b0;
     --text-3: #727680;
     --control: #24262b;
-    --control-edge: #34373e;
-    --control-strong: #4a4e57;
+    --control-edge: #7a7e88;
+    --control-strong: #989ca6;
     --control-press: #1d1f23;
     --control-shadow: 0 1px 0 rgb(255 255 255 / .04) inset, 0 1px 2px rgb(0 0 0 / .4);
-    --focus: #8a8e96;
+    --focus: #b8bcc4;
     --soft: #2a2d33;
     --pass: #4cb782;
     --fail: #eb6b67;
@@ -72,12 +72,12 @@ kbd + kbd { margin-left: 3px; }
 .launcher {
   position: fixed; right: 0; top: 50%; transform: translateY(-50%); z-index: 2147483000;
   display: grid; justify-items: center; gap: 7px; padding: 10px 8px 9px 9px;
-  border: 1px solid var(--border); border-right: 0; border-radius: 12px 0 0 12px;
+  border: 1px solid var(--control-edge); border-right: 0; border-radius: 12px 0 0 12px;
   background: var(--bg); color: var(--text-2); box-shadow: var(--shadow);
   height: auto; min-height: 0; font: inherit; cursor: pointer; transition: padding .18s ease, box-shadow .18s ease;
 }
 .launcher[data-open] { display: none; }
-.launcher:hover { padding-right: 14px; box-shadow: 0 8px 28px rgba(0,0,0,.14), 0 0 0 1px var(--border); }
+.launcher:hover { padding-right: 14px; border-color: var(--control-strong); box-shadow: 0 8px 28px rgba(0,0,0,.14), 0 0 0 1px var(--control-strong); }
 .ring {
   position: relative; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%;
   transition: background .3s ease;
@@ -114,7 +114,7 @@ kbd + kbd { margin-left: 3px; }
 }
 ui-drawer-handle { display: flex; justify-content: center; padding: 6px 0 0; }
 ui-drawer-handle button { width: 56px; height: 20px; padding: 0; border: 0; background: transparent; position: relative; cursor: grab; }
-ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12px; border-radius: 999px; background: var(--border-2); }
+ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12px; border-radius: 999px; background: var(--control-edge); }
 
 .panel, .body { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 
@@ -141,13 +141,16 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .list { list-style: none; margin: 0; padding: 4px 8px 8px; overflow-y: auto; min-height: 0; }
 .list-foot { border-top: 1px solid var(--border); padding: 8px 12px 10px 16px; }
 .list-toast { margin: 0 12px 12px; }
-.detail:focus, .help:focus { outline: none; }
+.detail:focus:not(:focus-visible) { outline: none; }
+.detail:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.help:focus:not(:focus-visible) { outline: none; }
+.help:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .back {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; margin-right: 2px;
-  border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text-2);
+  border: 1px solid var(--control-edge); border-radius: 6px; background: var(--bg); color: var(--text-2);
   font: 500 12px/1 inherit; font-family: inherit; cursor: pointer;
 }
-.back:hover { background: var(--hover); color: var(--text); }
+.back:hover { border-color: var(--control-strong); background: var(--hover); color: var(--text); }
 .row {
   width: 100%; display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 6px 8px;
   border: 0; border-radius: 6px; background: transparent; color: var(--text-2); text-align: left;
@@ -237,7 +240,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .btn:hover { border-color: var(--control-strong); text-decoration: none; }
 .btn:active, .vote:active, .back:active { background: var(--control-press); box-shadow: none; }
 .btn.primary { border-color: var(--control-strong); font-weight: 600; }
-.btn.primary:hover { border-color: var(--text-3); }
+.btn.primary:hover { border-color: var(--text); }
 .btn:disabled, .btn[aria-disabled="true"] { opacity: .55; cursor: default; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .link { border: 0; background: none; padding: 0; color: var(--text-3); font: inherit; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
@@ -250,11 +253,11 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .error { margin: 0; color: var(--fail); font-size: 12px; }
 .note textarea {
   width: 100%; min-height: 32px; max-height: 96px; resize: none; field-sizing: content; padding: 6px 10px;
-  border: 1px solid var(--border); border-radius: 6px; background: var(--bg-2); color: var(--text);
+  border: 1px solid var(--control-edge); border-radius: 6px; background: var(--bg-2); color: var(--text);
   font: 13px/1.45 var(--font-inter, "Inter"), system-ui, sans-serif;
 }
 .note textarea::placeholder { color: var(--text-3); }
-.note textarea:focus { outline: none; border-color: var(--control-strong); background: var(--bg); box-shadow: 0 0 0 3px var(--soft); }
+.note textarea:focus { border-color: var(--control-strong); background: var(--bg); }
 .votes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .vote {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px;
@@ -289,7 +292,8 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 
 .launcher-count, .sub, .row-when, .count, .back { font-variant-numeric: tabular-nums; }
 @media (prefers-contrast: more) {
-  :host { --border: var(--control-strong); --border-2: var(--text-3); --control-edge: var(--text-3); --text-3: var(--text-2); }
-  :focus-visible { outline-width: 3px; outline-color: var(--text); }
+  :host { --border: var(--text-2); --border-2: var(--text-2); --control-edge: var(--text-2); --control-strong: var(--text); --focus: var(--text); --text-3: var(--text-2); }
+  :focus-visible, .detail:focus-visible, .help:focus-visible { outline-width: 3px; outline-color: var(--text); }
+  .detail:focus-visible, .help:focus-visible { outline-offset: -3px; }
 }
 `;
