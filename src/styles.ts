@@ -140,6 +140,7 @@ ui-drawer-handle button::after { content: ""; position: absolute; inset: 8px 12p
 .list { list-style: none; margin: 0; padding: 4px 8px 8px; overflow-y: auto; min-height: 0; }
 .list-foot { border-top: 1px solid var(--border); padding: 8px 12px 10px 16px; }
 .list-toast { margin: 0 12px 12px; }
+.error.list-error { margin: 0 12px 12px; }
 .detail:focus { outline: none; }
 .back {
   display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; margin-right: 2px;
@@ -226,6 +227,13 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .waiting { display: flex; align-items: center; gap: 8px; color: var(--text-3); font-family: inherit; }
 .pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
+.evidence-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px;
+  border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--fail) 8%, var(--bg));
+  color: var(--fail); font-size: 12px;
+}
+.evidence-error:last-child { border-bottom: 0; }
+.evidence-error span { min-width: 0; overflow-wrap: anywhere; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; padding: 0 10px;
@@ -241,12 +249,20 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .link { border: 0; background: none; padding: 0; color: var(--text-3); font: inherit; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
 .link:hover { color: var(--text); }
+.link:disabled { opacity: .55; cursor: default; }
 .spinner { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; }
 @keyframes spin { to { transform: rotate(1turn); } }
 .toast { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--bg-2); color: var(--text-2); font: 11.5px var(--mono); overflow-wrap: anywhere; }
 
 .dock { border-top: 1px solid var(--border); padding: 10px 12px 12px; display: grid; gap: 8px; background: var(--bg); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
-.error { margin: 0; color: var(--fail); font-size: 12px; }
+.error {
+  margin: 0; padding: 7px 10px; border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--fail) 30%, var(--border));
+  background: color-mix(in srgb, var(--fail) 8%, var(--bg));
+  color: var(--fail); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.startup-error { padding: 12px 16px 16px; display: grid; gap: 10px; }
+.startup-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .note textarea {
   width: 100%; min-height: 32px; max-height: 96px; resize: none; field-sizing: content; padding: 6px 10px;
   border: 1px solid var(--border); border-radius: 6px; background: var(--bg-2); color: var(--text);

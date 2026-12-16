@@ -9,8 +9,32 @@ import { parse as parseYaml } from "yaml";
 import { findCommand, type Manifest, parseManifest } from "./manifest";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const COMMAND_TIMEOUT_MS = 180_000;
+export const COMMAND_TIMEOUT_MS = 180_000;
 const MAX_EVIDENCE_BYTES = 256 * 1024;
+const LOCAL_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+
+function isLocalOrigin(origin: string | undefined): origin is string {
+  if (!origin) return false;
+  try {
+    const { hostname } = new URL(origin);
+    return LOCAL_HOSTS.includes(hostname) || hostname.endsWith(".local");
+  } catch {
+    return false;
+  }
+}
+
+function corsHeaders(origin: string) {
+  return {
+    "access-control-allow-origin": origin,
+    "access-control-allow-methods": "GET, POST",
+    "access-control-allow-headers": "content-type",
+    vary: "origin",
+  };
+}
+
+function formatDuration(ms: number): string {
+  return ms >= 1000 ? `${Math.round(ms / 1000)}s` : `${ms}ms`;
+}
 
 const hash = (input: string) => createHash("sha256").update(input).digest("hex").slice(0, 16);
 
@@ -53,12 +77,21 @@ export async function readEvidence(
   return { offset: size, entries };
 }
 
-function runCommand(command: string, cwd: string) {
-  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn(command, { cwd, shell: true, env: process.env });
+function runCommand(command: string, cwd: string, timeoutMs = COMMAND_TIMEOUT_MS) {
+  return new Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; error?: string }>((resolve) => {
+    const child = spawn(command, { cwd, shell: true, env: process.env, detached: true });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGTERM"), COMMAND_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGTERM");
+        else child.kill("SIGTERM");
+      } catch {
+        child.kill("SIGTERM");
+      }
+    }, timeoutMs);
     child.stdout.on("data", (data) => {
       stdout += data;
     });
@@ -67,7 +100,12 @@ function runCommand(command: string, cwd: string) {
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000) });
+      const base = { code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000), timedOut };
+      if (timedOut) {
+        resolve({ ...base, error: `Command timed out after ${formatDuration(timeoutMs)}` });
+      } else {
+        resolve(base);
+      }
     });
   });
 }
@@ -92,11 +130,13 @@ export interface ServeOptions {
   manifestFile: string;
   port: number;
   resultsDir: string;
+  commandTimeoutMs?: number;
 }
 
-export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOptions, "port">) {
+export function createVersoServer({ manifestFile, resultsDir, commandTimeoutMs = COMMAND_TIMEOUT_MS }: Omit<ServeOptions, "port">) {
   const baseDir = path.dirname(path.resolve(manifestFile));
   return createServer(async (request: IncomingMessage, response: ServerResponse) => {
+    let cors: Record<string, string> = isLocalOrigin(request.headers.origin) ? corsHeaders(request.headers.origin) : {};
     const send = (status: number, payload: unknown, type = "application/json") => {
       response.writeHead(status, { "content-type": type, ...cors });
       response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
@@ -105,17 +145,10 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     try {
       manifest = loadManifest(manifestFile);
     } catch (error) {
-      response.writeHead(500, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: (error as Error).message }));
-      return;
+      return send(500, { error: (error as Error).message });
     }
     const appOrigin = new URL(manifest.app).origin;
-    const cors = {
-      "access-control-allow-origin": appOrigin,
-      "access-control-allow-methods": "GET, POST",
-      "access-control-allow-headers": "content-type",
-      vary: "origin",
-    };
+    cors = corsHeaders(appOrigin);
     const url = new URL(request.url ?? "/", "http://verso.local");
     if (request.method === "OPTIONS") return send(204, "", "text/plain");
     if (request.method === "POST" && request.headers.origin !== appOrigin) {
@@ -151,8 +184,8 @@ export function createVersoServer({ manifestFile, resultsDir }: Omit<ServeOption
     if (request.method === "POST" && run) {
       const command = findCommand(manifest, run[1], run[2]);
       if (!command) return send(404, { error: "No such command in the manifest" });
-      const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."));
-      return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
+      const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."), commandTimeoutMs);
+      return send(result.code === 0 && !result.timedOut ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
     }
     if (request.method === "POST" && url.pathname === "/results") {
       const markdown = await body(request);

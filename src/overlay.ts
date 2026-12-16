@@ -1,11 +1,14 @@
 import "@ui-sdk/web/drawer";
 import uiCss from "../node_modules/@ui-sdk/web/browser/web.css";
+import { type CompanionClient, createClient, type EvidenceEntry, type Vars } from "./client";
 import { type KeyAction, keyAction, SHORTCUTS } from "./keys";
 import type { Item, Manifest, Vote } from "./manifest";
 import { castVote, currentVote, NoteRequired, type Records, type Summary, skipBlocks, summarize, toMarkdown } from "./results";
 import { overlayCss } from "./styles";
 
 export const ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+export const POLL_BASE_MS = 2000;
+export const POLL_MAX_MS = 30_000;
 
 export function hostAllowed(hostname: string): boolean {
   return ALLOWED_HOSTS.includes(hostname) || hostname.endsWith(".local");
@@ -39,8 +42,6 @@ export function ago(iso: string, now: Date): string {
   return new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
 
-type Vars = { [key: string]: string };
-
 interface Saved {
   records: Records;
   vars: { [itemId: string]: Vars };
@@ -48,11 +49,6 @@ interface Saved {
   current: number;
   folded?: boolean;
   detail?: boolean;
-}
-
-interface EvidenceEntry {
-  text: string;
-  groups: { [key: string]: string };
 }
 
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -94,6 +90,7 @@ function load(manifest: Manifest): Saved {
 }
 
 export class VersoOverlay extends HTMLElement {
+  private client?: CompanionClient;
   private manifest?: Manifest;
   private saved!: Saved;
   private evidence: { [key: string]: EvidenceEntry[] } = {};
@@ -101,14 +98,27 @@ export class VersoOverlay extends HTMLElement {
   private busy = "";
   private output = "";
   private error = "";
+  private startupError = "";
+  private evidenceError = "";
   private help = false;
   private popped = "";
-  private poll?: ReturnType<typeof setInterval>;
+  private shellMode: "none" | "error" | "full" = "none";
+  private bound = false;
+  private pollTimer?: ReturnType<typeof setTimeout>;
+  private polling = false;
+  private pollQueued = false;
+  private pollFailures = 0;
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
+  private readonly onVisibility = () => this.handleVisibility();
 
   get server(): string {
     return this.getAttribute("server") ?? "";
+  }
+
+  private getClient(): CompanionClient {
+    if (!this.client) this.client = createClient(this.server);
+    return this.client;
   }
 
   async connectedCallback() {
@@ -116,32 +126,121 @@ export class VersoOverlay extends HTMLElement {
       console.warn(`verso: refused to start on ${location.hostname}`);
       return;
     }
-    const sheet = new CSSStyleSheet();
-    sheet.replaceSync(`${uiCss}\n${overlayCss}`);
-    this.root.adoptedStyleSheets = [sheet];
-    const response = await fetch(`${this.server}/manifest.json`);
-    const manifest = (await response.json()) as Manifest;
-    if (new URL(manifest.app).origin !== location.origin) {
-      console.warn(`verso: this checklist is for ${manifest.app}, not ${location.origin}`);
-      return;
+    if (this.root.adoptedStyleSheets.length === 0) {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(`${uiCss}\n${overlayCss}`);
+      this.root.adoptedStyleSheets = [sheet];
     }
-    this.manifest = manifest;
-    this.saved = load(manifest);
-    this.saved.current = Math.min(this.saved.current, manifest.items.length - 1);
-    this.render();
-    this.root.addEventListener("click", (event) => this.onClick(event));
-    this.root.addEventListener("input", (event) => {
-      const target = event.target as HTMLElement;
-      if (target.matches("textarea[data-note]")) this.drafts[this.item.id] = (target as HTMLTextAreaElement).value;
-    });
+    if (!this.bound) {
+      this.bound = true;
+      this.root.addEventListener("click", (event) => this.onClick(event));
+      this.root.addEventListener("input", (event) => {
+        if (!this.manifest) return;
+        const target = event.target as HTMLElement;
+        if (target.matches("textarea[data-note]")) this.drafts[this.item.id] = (target as HTMLTextAreaElement).value;
+      });
+    }
+    this.client = createClient(this.server);
     document.addEventListener("keydown", this.onKey, true);
-    this.poll = setInterval(() => this.refreshEvidence(), 2000);
-    await this.refreshEvidence();
+    document.addEventListener("visibilitychange", this.onVisibility);
+    await this.loadManifest();
   }
 
   disconnectedCallback() {
-    clearInterval(this.poll);
+    this.stopPolling();
     document.removeEventListener("keydown", this.onKey, true);
+    document.removeEventListener("visibilitychange", this.onVisibility);
+  }
+
+  private async loadManifest() {
+    if (this.busy === "startup") return;
+    this.busy = "startup";
+    if (this.shellMode === "error") this.renderStartupError();
+    const result = await this.getClient().fetchManifest();
+    this.busy = "";
+    if (!result.ok) {
+      this.startupError = result.error;
+      this.renderStartupError();
+      return;
+    }
+    let appOrigin = "";
+    try {
+      appOrigin = new URL(result.data.app).origin;
+    } catch {
+      this.startupError = `Manifest app URL "${result.data.app}" is invalid.`;
+      this.renderStartupError();
+      return;
+    }
+    if (appOrigin !== location.origin) {
+      console.warn(`verso: this checklist is for ${result.data.app}, not ${location.origin}`);
+      this.startupError = `This checklist is for ${result.data.app}, not ${location.origin}.`;
+      this.renderStartupError();
+      return;
+    }
+    this.startupError = "";
+    this.manifest = result.data;
+    this.saved = load(result.data);
+    this.saved.current = Math.min(this.saved.current, result.data.items.length - 1);
+    this.render();
+    if (this.shouldPoll) await this.pollOnce();
+  }
+
+  private get shouldPoll(): boolean {
+    return Boolean(this.manifest && this.isConnected && !this.saved?.folded && !document.hidden);
+  }
+
+  private stopPolling() {
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  private schedulePoll(delay: number) {
+    this.stopPolling();
+    if (!this.shouldPoll) return;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = undefined;
+      void this.pollOnce();
+    }, delay);
+  }
+
+  private handleVisibility() {
+    if (document.hidden) {
+      this.stopPolling();
+    } else if (this.shouldPoll) {
+      this.schedulePoll(0);
+    }
+  }
+
+  private async pollOnce() {
+    if (this.polling) {
+      this.pollQueued = true;
+      return;
+    }
+    if (!this.shouldPoll) return;
+    this.stopPolling();
+    this.polling = true;
+    this.pollQueued = false;
+    let ok = true;
+    try {
+      ok = await this.refreshEvidence();
+    } finally {
+      this.polling = false;
+    }
+    if (!this.shouldPoll) return;
+    if (this.pollQueued) {
+      this.pollQueued = false;
+      void this.pollOnce();
+      return;
+    }
+    if (ok) {
+      this.pollFailures = 0;
+    } else {
+      this.pollFailures += 1;
+    }
+    const delay = ok ? POLL_BASE_MS : Math.min(POLL_MAX_MS, POLL_BASE_MS * 2 ** this.pollFailures);
+    this.schedulePoll(delay);
   }
 
   private persist() {
@@ -167,9 +266,16 @@ export class VersoOverlay extends HTMLElement {
     const drawer = this.drawer;
     if (!drawer) return;
     drawer.open = open;
-    this.saved.folded = !open;
-    this.persist();
-    if (open) requestAnimationFrame(() => this.focusCurrentRow());
+    if (this.saved) {
+      this.saved.folded = !open;
+      this.persist();
+    }
+    if (open) {
+      this.schedulePoll(0);
+      requestAnimationFrame(() => this.focusCurrentRow());
+    } else {
+      this.stopPolling();
+    }
   }
 
   private focusCurrentRow() {
@@ -186,6 +292,7 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private handleKey(event: KeyboardEvent) {
+    if (!this.manifest) return;
     const path = event.composedPath();
     const inOverlay = path.includes(this);
     const inNote = path.some((node) => node instanceof HTMLTextAreaElement && node.matches("[data-note]"));
@@ -245,62 +352,102 @@ export class VersoOverlay extends HTMLElement {
     }
   }
 
-  private offsetKey(source: string) {
-    return `${this.item.id}:${source}`;
+  private offsetKey(itemId: string, source: string) {
+    return `${itemId}:${source}`;
   }
 
-  private async markEvidence() {
-    for (const source of this.item.evidence) {
-      const response = await fetch(`${this.server}/evidence/${source}`);
-      const { offset } = (await response.json()) as { offset: number };
-      this.saved.offsets[this.offsetKey(source)] = offset;
-      this.evidence[source] = [];
+  private async markEvidence(targetItem?: Item): Promise<boolean> {
+    if (!this.manifest) return true;
+    const item = targetItem ?? this.item;
+    const itemId = item.id;
+    for (const source of item.evidence) {
+      const result = await this.getClient().fetchEvidence(source);
+      if (!result.ok) {
+        if (this.item.id === itemId) {
+          this.evidenceError = result.error;
+          this.renderEvidence();
+        }
+        return false;
+      }
+      this.saved.offsets[this.offsetKey(itemId, source)] = result.data.offset;
+      if (this.item.id === itemId) this.evidence[source] = [];
     }
     this.persist();
+    if (this.item.id === itemId) {
+      this.evidenceError = "";
+      this.renderEvidence();
+    }
+    return true;
   }
 
-  private async refreshEvidence() {
-    if (!this.manifest || this.item.evidence.length === 0) return;
+  private async refreshEvidence(): Promise<boolean> {
+    if (!this.manifest) return true;
+    const item = this.item;
+    const itemId = item.id;
+    if (item.evidence.length === 0) return true;
     let changed = false;
-    for (const source of this.item.evidence) {
-      const offset = this.saved.offsets[this.offsetKey(source)];
+    for (const source of item.evidence) {
+      const offset = this.saved.offsets[this.offsetKey(itemId, source)];
       if (offset === undefined) {
-        await this.markEvidence();
-        return;
+        return await this.markEvidence(item);
       }
-      const response = await fetch(`${this.server}/evidence/${source}?offset=${offset}`);
-      const { entries } = (await response.json()) as { entries: EvidenceEntry[] };
-      if (JSON.stringify(entries) !== JSON.stringify(this.evidence[source] ?? [])) {
-        this.evidence[source] = entries;
+      const result = await this.getClient().fetchEvidence(source, offset);
+      if (!result.ok) {
+        if (this.item.id === itemId) {
+          this.evidenceError = result.error;
+          this.renderEvidence();
+        }
+        return false;
+      }
+      if (this.item.id !== itemId) return true;
+      if (JSON.stringify(result.data.entries) !== JSON.stringify(this.evidence[source] ?? [])) {
+        this.evidence[source] = result.data.entries;
         changed = true;
       }
     }
-    if (changed) this.renderEvidence();
+    if (this.item.id === itemId) {
+      if (this.evidenceError) {
+        this.evidenceError = "";
+        changed = true;
+      }
+      if (changed) this.renderEvidence();
+    }
+    return true;
   }
 
   private async runCommand(commandId: string, kind: "setup" | "action") {
-    if (this.busy) return;
+    if (this.busy || !this.manifest) return;
+    const item = this.item;
+    const itemId = item.id;
     this.busy = commandId;
     this.error = "";
     this.output = "";
     this.render();
     try {
-      const response = await fetch(`${this.server}/run/${this.item.id}/${commandId}`, { method: "POST" });
-      const result = (await response.json()) as { code: number; stdout: string; stderr: string; json?: { vars?: Vars; start?: string } };
-      if (result.code !== 0) {
-        this.error = `${commandId} failed:\n${(result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n")}`;
-      } else if (kind === "setup" && result.json?.vars) {
-        this.saved.vars[this.item.id] = { ...result.json.vars, start: result.json.start ?? "" };
-        await this.markEvidence();
+      const result = await this.getClient().runCommand(itemId, commandId);
+      if (!result.ok) {
+        this.error = result.error;
       } else {
-        this.output = result.stdout.trim().split("\n").slice(-3).join("\n");
+        const json = result.data.json;
+        if (kind === "setup" && json && (json.vars !== undefined || json.start !== undefined)) {
+          const prev = this.saved.vars[itemId] ?? {};
+          const nextVars = json.vars ? { ...json.vars } : { ...prev };
+          this.saved.vars[itemId] = {
+            ...nextVars,
+            start: json.start ?? (json.vars ? "" : prev.start ?? ""),
+          };
+          await this.markEvidence(item);
+        } else {
+          this.output = result.data.stdout.trim().split("\n").slice(-3).join("\n");
+        }
       }
     } catch (error) {
-      this.error = (error as Error).message;
+      this.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      this.busy = "";
+      this.persist();
+      this.render();
     }
-    this.busy = "";
-    this.persist();
-    this.render();
   }
 
   private vote(vote: Vote) {
@@ -329,29 +476,48 @@ export class VersoOverlay extends HTMLElement {
     this.output = "";
     this.error = "";
     this.evidence = {};
+    this.evidenceError = "";
     this.persist();
     this.render();
     if (focus) this.focusCurrentRow();
-    void this.refreshEvidence();
+    if (this.shouldPoll) void this.pollOnce();
   }
 
   private navigate(href: string) {
     this.saved.folded = true;
+    this.stopPolling();
     this.persist();
     location.assign(href);
   }
 
   private async results(mode: "copy" | "save") {
-    const markdown = toMarkdown(this.manifest as Manifest, this.saved.records);
-    if (mode === "copy") {
-      await navigator.clipboard.writeText(markdown);
-      this.output = "Results copied as Markdown.";
-    } else {
-      const response = await fetch(`${this.server}/results`, { method: "POST", body: markdown });
-      const { file } = (await response.json()) as { file: string };
-      this.output = `Results saved to ${file}`;
-    }
+    if (this.busy || !this.manifest) return;
+    this.busy = mode;
+    this.error = "";
+    this.output = "";
     this.render();
+    const markdown = toMarkdown(this.manifest, this.saved.records);
+    try {
+      if (mode === "copy") {
+        if (!navigator.clipboard?.writeText) {
+          throw new Error("Clipboard access is unavailable");
+        }
+        await navigator.clipboard.writeText(markdown);
+        this.output = "Results copied as Markdown.";
+      } else {
+        const result = await this.getClient().saveResults(markdown);
+        if (!result.ok) {
+          this.error = result.error;
+        } else {
+          this.output = `Results saved to ${result.data.file}`;
+        }
+      }
+    } catch (error) {
+      this.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      this.busy = "";
+      this.render();
+    }
   }
 
   private onClick(event: Event) {
@@ -363,6 +529,18 @@ export class VersoOverlay extends HTMLElement {
       return;
     }
     const [action, value = ""] = (target.dataset.do ?? "").split(":");
+    if (action === "retry-startup") {
+      void this.loadManifest();
+      return;
+    }
+    if (!this.manifest) return;
+    if (action === "retry-evidence") {
+      this.pollFailures = 0;
+      this.evidenceError = "";
+      this.renderEvidence();
+      void this.pollOnce();
+      return;
+    }
     if (action === "go") {
       this.go(Number(value), true);
       this.showDetail(true);
@@ -371,7 +549,7 @@ export class VersoOverlay extends HTMLElement {
     if (action === "vote") this.vote(value as Vote);
     if (action === "setup") void this.runCommand(value, "setup");
     if (action === "action") void this.runCommand(value, "action");
-    if (action === "mark") void this.markEvidence().then(() => this.renderEvidence());
+    if (action === "mark") void this.markEvidence();
     if (action === "copy") void this.results("copy");
     if (action === "save") void this.results("save");
     if (action === "help") this.perform({ type: "help" });
@@ -384,7 +562,10 @@ export class VersoOverlay extends HTMLElement {
 
   private evidenceHtml(): string {
     const manifest = this.manifest as Manifest;
-    return this.item.evidence
+    const banner = this.evidenceError
+      ? `<div class="evidence-error" role="alert"><span>Disconnected: ${escapeHtml(this.evidenceError)}</span><button class="btn ghost" data-do="retry-evidence">Retry</button></div>`
+      : "";
+    const sources = this.item.evidence
       .map((source) => {
         const entries = this.evidence[source] ?? [];
         const label = manifest.evidence[source]?.label ?? source;
@@ -395,17 +576,65 @@ export class VersoOverlay extends HTMLElement {
                 return `<li>${escapeHtml(values.length ? values.join("  ") : entry.text)}</li>`;
               })
               .join("")
-          : `<li class="waiting"><span class="pulse"></span>Waiting for the app</li>`;
-        return `<div class="source"><div class="source-head"><span>${escapeHtml(label)}</span><span class="count${entries.length ? " has" : ""}">${entries.length}</span></div><ul>${rows}</ul></div>`;
+          : this.evidenceError
+            ? ""
+            : `<li class="waiting"><span class="pulse"></span>Waiting for the app</li>`;
+        return `<div class="source"><div class="source-head"><span>${escapeHtml(label)}</span><span class="count${entries.length ? " has" : ""}">${entries.length}</span></div>${rows ? `<ul>${rows}</ul>` : ""}</div>`;
       })
       .join("");
+    return `${banner}${sources}`;
   }
 
   private get wide() {
     return matchMedia("(min-width: 768px)").matches;
   }
 
+  private renderStartupError() {
+    if (this.shellMode !== "error") {
+      this.shellMode = "error";
+      const wide = this.wide;
+      const placement = wide
+        ? 'side="right" modal="false" close-on-outside-press="false" driver="pointer"'
+        : 'side="bottom" snap-points="0.55,0.94" modal-above="0.55"';
+      this.root.innerHTML = `
+        <ui-drawer ${placement} default-open dismissible="false">
+          <ui-drawer-trigger><button class="launcher fail" data-launcher aria-label="Verso checklist error"></button></ui-drawer-trigger>
+          <ui-drawer-content class="${wide ? "side" : "sheet"}" initial-focus="none" final-focus="none">
+            ${wide ? "" : '<ui-drawer-handle><button aria-label="Resize the checklist"></button></ui-drawer-handle>'}
+            <div class="panel" data-panel></div>
+          </ui-drawer-content>
+        </ui-drawer>`;
+    }
+    const launcher = this.root.querySelector("[data-launcher]") as HTMLElement | null;
+    if (launcher) {
+      launcher.className = "launcher fail";
+      launcher.title = "Verso checklist error";
+      launcher.innerHTML = `<span class="ring" style="background: var(--fail)"><span class="ring-core">${ICONS.fail}</span></span><span class="launcher-count">!</span><span class="launcher-label">Verso</span>`;
+    }
+    const panel = this.root.querySelector("[data-panel]") as HTMLElement | null;
+    if (panel) {
+      panel.innerHTML = `
+        <header class="top">
+          <span class="brand">${ICONS.mark}</span>
+          <div class="heading">
+            <ui-drawer-title class="title">Verso</ui-drawer-title>
+            <ui-drawer-description class="sub"><span class="dot fail"></span>Connection error</ui-drawer-description>
+          </div>
+          <ui-drawer-close><button class="icon" aria-label="Close">${ICONS.close}</button></ui-drawer-close>
+        </header>
+        <section class="startup-error">
+          <p class="error" role="alert">${escapeHtml(this.startupError)}</p>
+          <div class="startup-actions">
+            <button class="btn primary" data-do="retry-startup" ${this.busy === "startup" ? "disabled" : ""}>
+              ${this.busy === "startup" ? '<span class="spinner"></span>Retrying' : "Retry"}
+            </button>
+          </div>
+        </section>`;
+    }
+  }
+
   private shell() {
+    this.shellMode = "full";
     const wide = this.wide;
     const placement = wide
       ? 'side="right" modal="false" close-on-outside-press="false" driver="pointer"'
@@ -422,13 +651,15 @@ export class VersoOverlay extends HTMLElement {
     drawer.addEventListener("openchange", (event) => {
       this.saved.folded = !(event as CustomEvent<{ value: boolean }>).detail.value;
       this.persist();
+      if (this.saved.folded) this.stopPolling();
+      else this.schedulePoll(0);
     });
   }
 
   private render() {
     const manifest = this.manifest;
     if (!manifest) return;
-    if (!this.drawer) this.shell();
+    if (this.shellMode !== "full" || !this.drawer) this.shell();
     const item = this.item;
     const summary = summarize(manifest, this.saved.records);
     const record = currentVote(this.saved.records, item);
@@ -478,11 +709,15 @@ export class VersoOverlay extends HTMLElement {
         }</span></div>`
       : "";
 
+    const copyLabel = this.busy === "copy" ? '<span class="spinner"></span>Copying' : `Copy ${kbd("C")}`;
+    const saveLabel = this.busy === "save" ? '<span class="spinner"></span>Saving' : `Save ${kbd("E")}`;
+    const resultsDisabled = this.busy ? "disabled" : "";
+
     const finished = done === summary.total
       ? `<div class="finished ${summary.failed ? "fail" : "pass"}">
           <span class="status ${summary.failed ? "fail" : "pass"}">${summary.failed ? ICONS.fail : ICONS.pass}</span>
           <span class="finished-text"><strong>${summary.failed ? `Release blocked: ${summary.failed} failed` : "Ready to release"}</strong><span>${summary.passed} passed${summary.skipped ? ` · ${summary.skipped} skipped` : ""}${summary.failed ? ` · ${summary.failed} failed` : ""}</span></span>
-          <button class="btn primary" data-do="save">Save results ${kbd("E")}</button>
+          <button class="btn primary" data-do="save" ${resultsDisabled}>${this.busy === "save" ? '<span class="spinner"></span>Saving' : `Save results ${kbd("E")}`}</button>
         </div>`
       : "";
 
@@ -517,8 +752,9 @@ export class VersoOverlay extends HTMLElement {
     const listView = `${finished}<ul class="list" aria-label="Checks">${rows}</ul>
       <footer class="foot list-foot">
         <span>${kbd("↵")} or ${kbd("1")}–${kbd(String(Math.min(9, manifest.items.length)))} to open a check</span>
-        <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
+        <span class="foot-actions"><button class="link" data-do="copy" ${resultsDisabled}>${copyLabel}</button><button class="link" data-do="save" ${resultsDisabled}>${saveLabel}</button></span>
       </footer>
+      ${this.error ? `<p class="error list-error" role="alert">${escapeHtml(this.error)}</p>` : ""}
       ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
 
     const detailView = `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
@@ -553,7 +789,7 @@ export class VersoOverlay extends HTMLElement {
         </div>
         <div class="foot">
           <span>${skipBlocks(item) ? "A skip here blocks the release" : `${kbd("J")}${kbd("K")} next check · ${kbd("Esc")} list`}</span>
-          <span class="foot-actions"><button class="link" data-do="copy">Copy ${kbd("C")}</button><button class="link" data-do="save">Save ${kbd("E")}</button></span>
+          <span class="foot-actions"><button class="link" data-do="copy" ${resultsDisabled}>${copyLabel}</button><button class="link" data-do="save" ${resultsDisabled}>${saveLabel}</button></span>
         </div>
       </footer>`;
 
