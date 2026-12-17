@@ -275,7 +275,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .foot { display: flex; justify-content: space-between; align-items: center; color: var(--text-3); font-size: 11.5px; }
 .foot > span { display: inline-flex; align-items: center; gap: 4px; }
 .foot-warn { color: var(--text-2); }
-.foot-actions { gap: 12px !important; }
+.foot-actions { margin-left: auto; gap: 12px !important; }
 
 .help { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 16px; }
 .help-setting {
@@ -310,7 +310,10 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
   .btn, .vote, .icon { min-height: var(--target-min); }
   .btn, .vote { min-width: var(--target-min); }
   .icon { width: var(--target-min); min-width: var(--target-min); }
+  .back { padding: 0 12px 0 8px; }
+  .link { padding: 0 10px; }
   .note textarea { min-height: var(--target-min); font-size: 16px; }
+  .foot { flex-wrap: wrap; gap: 4px 12px; }
   .foot-hint { visibility: hidden; }
 }
 

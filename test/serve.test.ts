@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   renameSync,
+  rmSync,
   truncateSync,
   unlinkSync,
   writeFileSync,
@@ -43,6 +44,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return {
     ...actual,
     readFile: vi.fn(actual.readFile),
+    stat: vi.fn(actual.stat),
   };
 });
 
@@ -483,37 +485,66 @@ describe("resolveResultsFile", () => {
   );
 });
 
-describe("manifest and bundle caching", () => {
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 500, intervalMs = 15): Promise<number> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await check()) return Date.now() - start;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`Condition not met within ${timeoutMs} ms`);
+}
+
+describe("manifest and bundle watching", () => {
   const cacheDir = mkdtempSync(path.join(tmpdir(), "verso-cache-"));
   const manifestFile = path.join(cacheDir, "checklist.yaml");
   const logFile = path.join(cacheDir, "app.log");
-  const cacheServer = createVersoServer({ manifestFile, resultsDir: path.join(cacheDir, "results") });
+  const bundleFile = path.join(cacheDir, "verso.js");
+  const cacheServer = createVersoServer({ manifestFile, resultsDir: path.join(cacheDir, "results"), bundleFile });
   let cacheBase = "";
 
   beforeAll(async () => {
     writeFileSync(manifestFile, stringify(raw));
     writeFileSync(logFile, "boot\n");
+    writeFileSync(bundleFile, 'console.log("cached verso bundle");\n');
     await new Promise<void>((resolve) => cacheServer.listen(0, "127.0.0.1", resolve));
     cacheBase = `http://127.0.0.1:${(cacheServer.address() as AddressInfo).port}`;
   });
-  afterAll(() => cacheServer.close());
+  afterAll(async () => {
+    await new Promise<void>((resolve) => cacheServer.close(() => resolve()));
+    rmSync(cacheDir, { recursive: true, force: true });
+  });
 
-  it("caches unchanged manifest and bundle without sync fs calls or re-parsing", async () => {
+  it("deduplicates concurrent cold-start loads into a single parse", async () => {
+    const parseSpy = vi.mocked(manifestModule.parseManifest);
+    parseSpy.mockClear();
+
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => fetch(`${cacheBase}/manifest.json`).then((r) => r.json())),
+    );
+    for (const data of responses) {
+      expect(data.title).toBe("App v1");
+    }
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves unchanged manifest and bundle from memory with zero fs or stat syscalls", async () => {
     // Warm the cache
     const initial = await fetch(`${cacheBase}/manifest.json`);
     expect(initial.status).toBe(200);
-    await fetch(`${cacheBase}/verso.js`);
+    expect((await fetch(`${cacheBase}/verso.js`)).status).toBe(200);
 
     const parseSpy = vi.mocked(manifestModule.parseManifest);
     const readFileSyncSpy = vi.mocked(fs.readFileSync);
     const existsSyncSpy = vi.mocked(fs.existsSync);
     const statSyncSpy = vi.mocked(fs.statSync);
     const readFileSpy = vi.mocked(fsPromises.readFile);
+    const statSpy = vi.mocked(fsPromises.stat);
     parseSpy.mockClear();
     readFileSyncSpy.mockClear();
     existsSyncSpy.mockClear();
     statSyncSpy.mockClear();
     readFileSpy.mockClear();
+    statSpy.mockClear();
 
     const optRes = await fetch(`${cacheBase}/manifest.json`, { method: "OPTIONS" });
     expect(optRes.status).toBe(204);
@@ -523,7 +554,15 @@ describe("manifest and bundle caching", () => {
     expect((await manifestRes.json()).title).toBe("App v1");
 
     const bundleRes = await fetch(`${cacheBase}/verso.js`);
-    expect([200, 404]).toContain(bundleRes.status);
+    expect(bundleRes.status).toBe(200);
+    expect(bundleRes.headers.get("etag")).toMatch(/^"[0-9a-f]{16}"$/);
+
+    expect(parseSpy).not.toHaveBeenCalled();
+    expect(readFileSyncSpy).not.toHaveBeenCalled();
+    expect(existsSyncSpy).not.toHaveBeenCalled();
+    expect(statSyncSpy).not.toHaveBeenCalled();
+    expect(readFileSpy).not.toHaveBeenCalled();
+    expect(statSpy).not.toHaveBeenCalled();
 
     const markRes = await fetch(`${cacheBase}/evidence/emails`);
     expect(markRes.status).toBe(200);
@@ -540,28 +579,27 @@ describe("manifest and bundle caching", () => {
     expect(readFileSpy).not.toHaveBeenCalled();
   });
 
-  it("deduplicates concurrent reloads after a manifest edit", async () => {
+  it("reloads on in-place edit and atomic rename without restarting", async () => {
     const parseSpy = vi.mocked(manifestModule.parseManifest);
     parseSpy.mockClear();
 
-    writeFileSync(manifestFile, stringify({ ...raw, title: "App v2 concurrent" }));
-    const responses = await Promise.all(
-      Array.from({ length: 5 }, () => fetch(`${cacheBase}/manifest.json`).then((r) => r.json())),
-    );
-    for (const data of responses) {
-      expect(data.title).toBe("App v2 concurrent");
-    }
-    expect(parseSpy).toHaveBeenCalledTimes(1);
-  });
-
-  it("reloads on in-place edit and atomic rename without restarting", async () => {
     const newOrigin = "http://127.0.0.1:4100";
     writeFileSync(manifestFile, stringify({ ...raw, title: "App v3 in-place", app: newOrigin }));
+
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).title === "App v3 in-place";
+    });
+    expect(parseSpy).toHaveBeenCalledTimes(1);
 
     const inPlace = await fetch(`${cacheBase}/manifest.json`);
     expect(inPlace.status).toBe(200);
     expect(inPlace.headers.get("access-control-allow-origin")).toBe(newOrigin);
-    expect((await inPlace.json()).title).toBe("App v3 in-place");
+    const inPlaceBody = await inPlace.json();
+    expect(inPlaceBody.title).toBe("App v3 in-place");
+    expect(inPlaceBody.cwd).toBeUndefined();
+    expect(JSON.stringify(inPlaceBody)).not.toContain("echo");
 
     // Verify POST origin enforcement reflects the updated app origin
     const denied = await fetch(`${cacheBase}/run/invoices.recipients.send/setup`, {
@@ -570,18 +608,28 @@ describe("manifest and bundle caching", () => {
     });
     expect(denied.status).toBe(403);
 
+    const allowed = await fetch(`${cacheBase}/run/invoices.recipients.send/setup`, {
+      method: "POST",
+      headers: { origin: newOrigin },
+    });
+    expect(allowed.status).toBe(200);
+
     // Atomic rename (different inode)
     const tmpManifest = path.join(cacheDir, "checklist.yaml.tmp");
     writeFileSync(tmpManifest, stringify({ ...raw, title: "App v4 atomic" }));
     renameSync(tmpManifest, manifestFile);
 
-    const atomic = await fetch(`${cacheBase}/manifest.json`);
-    expect(atomic.status).toBe(200);
-    expect((await atomic.json()).title).toBe("App v4 atomic");
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).title === "App v4 atomic";
+    });
   });
 
   it("invalidates stale cache on broken YAML and recovers once fixed", async () => {
     writeFileSync(manifestFile, "version: [broken\n");
+
+    await waitFor(async () => (await fetch(`${cacheBase}/manifest.json`)).status === 500);
 
     const broken1 = await fetch(`${cacheBase}/manifest.json`);
     expect(broken1.status).toBe(500);
@@ -593,9 +641,11 @@ describe("manifest and bundle caching", () => {
 
     // Restore valid manifest
     writeFileSync(manifestFile, stringify({ ...raw, title: "App v5 recovered" }));
-    const recovered = await fetch(`${cacheBase}/manifest.json`);
-    expect(recovered.status).toBe(200);
-    expect((await recovered.json()).title).toBe("App v5 recovered");
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).title === "App v5 recovered";
+    });
   });
 
   it("handles missing evidence log file asynchronously", async () => {
@@ -608,11 +658,35 @@ describe("manifest and bundle caching", () => {
       }),
     );
 
+    await waitFor(async () => {
+      const res = await fetch(`${cacheBase}/manifest.json`);
+      if (res.status !== 200) return false;
+      return (await res.json()).items[0]?.id === "a.b.c";
+    });
+
     const mark = await (await fetch(`${cacheBase}/evidence/missing`)).json();
     expect(mark).toEqual({ offset: 0, entries: [] });
 
     const poll = await (await fetch(`${cacheBase}/evidence/missing?offset=0`)).json();
     expect(poll).toEqual({ offset: 0, entries: [], reset: true });
+  });
+
+  it("cleans up watchers and pending debounce timers on server.close()", async () => {
+    const closeDir = mkdtempSync(path.join(tmpdir(), "verso-close-"));
+    const closeManifest = path.join(closeDir, "checklist.yaml");
+    const closeServer = createVersoServer({ manifestFile: closeManifest, resultsDir: path.join(closeDir, "results") });
+    try {
+      writeFileSync(closeManifest, stringify(raw));
+      await new Promise<void>((resolve) => closeServer.listen(0, "127.0.0.1", resolve));
+      const closeBase = `http://127.0.0.1:${(closeServer.address() as AddressInfo).port}`;
+
+      expect((await fetch(`${closeBase}/manifest.json`)).status).toBe(200);
+      // Trigger a debounced reload right before closing to verify timer cleanup
+      writeFileSync(closeManifest, stringify({ ...raw, title: "Pending" }));
+    } finally {
+      await new Promise<void>((resolve) => closeServer.close(() => resolve()));
+      rmSync(closeDir, { recursive: true, force: true });
+    }
   });
 });
 

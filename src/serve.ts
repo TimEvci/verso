@@ -12,7 +12,8 @@ import { validateEvidenceRegex } from "./regex";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const COMMAND_TIMEOUT_MS = 180_000;
-const WATCH_DEBOUNCE_MS = 30;
+const WATCH_DEBOUNCE_MS = 50;
+const EVIDENCE_WATCH_DEBOUNCE_MS = 30;
 export const MAX_EVIDENCE_BYTES = 256 * 1024;
 export const MAX_EVIDENCE_LINE_LENGTH = 16 * 1024;
 export const MAX_EVIDENCE_TIME_MS = 200;
@@ -50,19 +51,31 @@ interface FileStatKey {
   ino: number;
 }
 
-interface ManifestSnapshot {
-  stat: FileStatKey;
-  manifest: Manifest;
-  appOrigin: string;
-  cors: Record<string, string>;
-  sanitizedJson: string;
-}
+type ManifestSnapshot =
+  | {
+      ok: true;
+      manifest: Manifest;
+      appOrigin: string;
+      cors: Record<string, string>;
+      manifestJson: Buffer;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
 
 interface BundleSnapshot {
-  stat: FileStatKey;
   content: Buffer;
   gzip: Buffer;
   etag: string;
+}
+
+function makeBundleSnapshot(content: Buffer): BundleSnapshot {
+  return {
+    content,
+    gzip: gzipSync(content),
+    etag: `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`,
+  };
 }
 
 const sameStat = (a: FileStatKey, b: FileStatKey) => a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
@@ -112,6 +125,29 @@ function sanitizeManifest(manifest: Manifest) {
       actions: actions.map(({ id, label }) => ({ id, label })),
     })),
   };
+}
+
+async function loadManifestSnapshot(file: string): Promise<ManifestSnapshot> {
+  try {
+    const raw = await readFile(file, "utf8");
+    const manifest = parseManifest(parseYaml(raw), hash);
+    const appOrigin = new URL(manifest.app).origin;
+    const cors = {
+      "access-control-allow-origin": appOrigin,
+      "access-control-allow-methods": "GET, POST",
+      "access-control-allow-headers": "content-type",
+      vary: "origin",
+    };
+    return {
+      ok: true,
+      manifest,
+      appOrigin,
+      cors,
+      manifestJson: Buffer.from(JSON.stringify(sanitizeManifest(manifest)), "utf8"),
+    };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
 }
 
 export function loadManifest(file: string): Manifest {
@@ -319,102 +355,179 @@ export function createVersoServer({
   resultsDir,
   bundleFile = path.join(ROOT, "dist", "verso.js"),
 }: Omit<ServeOptions, "port">) {
-  const baseDir = path.dirname(path.resolve(manifestFile));
-  let cachedManifest: ManifestSnapshot | undefined;
-  let inFlightManifest: { token: object; stat: FileStatKey; promise: Promise<ManifestSnapshot> } | undefined;
+  const resolvedManifest = path.resolve(manifestFile);
+  const baseDir = path.dirname(resolvedManifest);
+  const manifestBasename = path.basename(resolvedManifest);
+  const resolvedBundle = path.resolve(bundleFile);
+  const distDir = path.dirname(resolvedBundle);
+  const bundleBasename = path.basename(resolvedBundle);
 
-  let cachedBundle: BundleSnapshot | undefined;
-  let inFlightBundle: { token: object; stat: FileStatKey; promise: Promise<BundleSnapshot | undefined> } | undefined;
+  let closed = false;
 
-  async function getManifestSnapshot(): Promise<ManifestSnapshot> {
-    let info: FileStatKey;
-    try {
-      const stats = await stat(manifestFile);
-      info = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
-    } catch (error) {
-      cachedManifest = undefined;
-      throw error;
+  let manifestSnapshot: ManifestSnapshot | null = null;
+  let manifestReloadInFlight: Promise<ManifestSnapshot> | null = null;
+  let manifestReloadQueued = false;
+  let manifestWatcher: FSWatcher | null = null;
+  let manifestWatchFailed = false;
+  let manifestDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function reloadManifest(queueIfInFlight = true): Promise<ManifestSnapshot> {
+    if (manifestReloadInFlight) {
+      if (queueIfInFlight) manifestReloadQueued = true;
+      return manifestReloadInFlight;
     }
-    if (cachedManifest && sameStat(cachedManifest.stat, info)) return cachedManifest;
-    if (inFlightManifest && sameStat(inFlightManifest.stat, info)) return inFlightManifest.promise;
-
-    const token = {};
-    const promise = (async () => {
+    manifestReloadInFlight = (async () => {
       try {
-        const raw = await readFile(manifestFile, "utf8");
-        const manifest = parseManifest(parseYaml(raw), hash);
-        const appOrigin = new URL(manifest.app).origin;
-        const cors = {
-          "access-control-allow-origin": appOrigin,
-          "access-control-allow-methods": "GET, POST",
-          "access-control-allow-headers": "content-type",
-          vary: "origin",
-        };
-        const snapshot: ManifestSnapshot = {
-          stat: info,
-          manifest,
-          appOrigin,
-          cors,
-          sanitizedJson: JSON.stringify(sanitizeManifest(manifest)),
-        };
-        if (inFlightManifest?.token === token) {
-          cachedManifest = snapshot;
+        while (true) {
+          manifestReloadQueued = false;
+          const next = await loadManifestSnapshot(resolvedManifest);
+          manifestSnapshot = next;
+          if (!manifestReloadQueued || closed) return next;
         }
-        return snapshot;
-      } catch (error) {
-        cachedManifest = undefined;
-        throw error;
       } finally {
-        if (inFlightManifest?.token === token) {
-          inFlightManifest = undefined;
-        }
+        manifestReloadInFlight = null;
       }
     })();
-
-    inFlightManifest = { token, stat: info, promise };
-    return promise;
+    return manifestReloadInFlight;
   }
 
-  async function getBundle(): Promise<BundleSnapshot | undefined> {
-    let info: FileStatKey;
+  function scheduleManifestReload() {
+    if (closed) return;
+    if (manifestDebounceTimer) clearTimeout(manifestDebounceTimer);
+    manifestDebounceTimer = setTimeout(() => {
+      manifestDebounceTimer = null;
+      if (!closed) void reloadManifest(true);
+    }, WATCH_DEBOUNCE_MS);
+  }
+
+  function startManifestWatcher() {
+    if (closed || manifestWatcher) return;
     try {
-      const stats = await stat(bundleFile);
-      info = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+      const watcher = watch(baseDir, (_eventType, filename) => {
+        if (filename === null || filename.toString() === manifestBasename) {
+          scheduleManifestReload();
+        }
+      });
+      watcher.on("error", () => {
+        manifestWatchFailed = true;
+        watcher.close();
+        if (manifestWatcher === watcher) manifestWatcher = null;
+      });
+      manifestWatcher = watcher;
+      manifestWatchFailed = false;
+    } catch {
+      manifestWatchFailed = true;
+    }
+  }
+
+  async function getManifestSnapshot(): Promise<ManifestSnapshot> {
+    if (!manifestWatcher && !manifestWatchFailed && !closed) {
+      startManifestWatcher();
+    }
+    if (manifestWatchFailed) {
+      const next = await reloadManifest(true);
+      if (next.ok && !manifestWatcher && !closed) startManifestWatcher();
+      return next;
+    }
+    if (manifestSnapshot !== null) return manifestSnapshot;
+    return reloadManifest(false);
+  }
+
+  let bundleSnapshot: BundleSnapshot | null = null;
+  let bundleLoaded = false;
+  let bundleStat: FileStatKey | null = null;
+  let bundleReloadInFlight: Promise<BundleSnapshot | null> | null = null;
+  let bundleReloadQueued = false;
+  let bundleWatcher: FSWatcher | null = null;
+  let bundleWatchFailed = false;
+  let bundleDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function readBundleSnapshot(): Promise<BundleSnapshot | null> {
+    try {
+      return makeBundleSnapshot(await readFile(resolvedBundle));
     } catch (error) {
-      if (isEnoent(error)) {
-        cachedBundle = undefined;
-        return undefined;
-      }
+      if (isEnoent(error)) return null;
       throw error;
     }
-    if (cachedBundle && sameStat(cachedBundle.stat, info)) return cachedBundle;
-    if (inFlightBundle && sameStat(inFlightBundle.stat, info)) return inFlightBundle.promise;
+  }
 
-    const token = {};
-    const promise = (async () => {
+  function reloadBundle(queueIfInFlight = true): Promise<BundleSnapshot | null> {
+    if (bundleReloadInFlight) {
+      if (queueIfInFlight) bundleReloadQueued = true;
+      return bundleReloadInFlight;
+    }
+    bundleReloadInFlight = (async () => {
       try {
-        const content = await readFile(bundleFile);
-        const etag = `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
-        const snapshot: BundleSnapshot = { stat: info, content, gzip: gzipSync(content), etag };
-        if (inFlightBundle?.token === token) {
-          cachedBundle = snapshot;
+        while (true) {
+          bundleReloadQueued = false;
+          const next = await readBundleSnapshot();
+          bundleSnapshot = next;
+          bundleLoaded = true;
+          if (!bundleReloadQueued || closed) return next;
         }
-        return snapshot;
-      } catch (error) {
-        if (isEnoent(error)) {
-          cachedBundle = undefined;
-          return undefined;
-        }
-        throw error;
       } finally {
-        if (inFlightBundle?.token === token) {
-          inFlightBundle = undefined;
-        }
+        bundleReloadInFlight = null;
       }
     })();
+    return bundleReloadInFlight;
+  }
 
-    inFlightBundle = { token, stat: info, promise };
-    return promise;
+  function scheduleBundleReload() {
+    if (closed) return;
+    if (bundleDebounceTimer) clearTimeout(bundleDebounceTimer);
+    bundleDebounceTimer = setTimeout(() => {
+      bundleDebounceTimer = null;
+      if (!closed) void reloadBundle(true);
+    }, WATCH_DEBOUNCE_MS);
+  }
+
+  function startBundleWatcher() {
+    if (closed || bundleWatcher) return;
+    try {
+      const watcher = watch(distDir, (_eventType, filename) => {
+        if (filename === null || filename.toString() === bundleBasename) {
+          scheduleBundleReload();
+        }
+      });
+      watcher.on("error", () => {
+        bundleWatchFailed = true;
+        watcher.close();
+        if (bundleWatcher === watcher) bundleWatcher = null;
+      });
+      bundleWatcher = watcher;
+      bundleWatchFailed = false;
+    } catch {
+      bundleWatchFailed = true;
+    }
+  }
+
+  async function getBundle(): Promise<BundleSnapshot | null> {
+    if (!bundleWatcher && !bundleWatchFailed && !closed) {
+      startBundleWatcher();
+    }
+    if (bundleWatchFailed) {
+      try {
+        const stats = await stat(resolvedBundle);
+        const info: FileStatKey = { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+        if (!bundleLoaded || !bundleStat || !sameStat(bundleStat, info) || bundleSnapshot === null) {
+          bundleSnapshot = makeBundleSnapshot(await readFile(resolvedBundle));
+          bundleStat = info;
+          bundleLoaded = true;
+        }
+        if (!bundleWatcher && !closed) startBundleWatcher();
+        return bundleSnapshot;
+      } catch (error) {
+        if (isEnoent(error)) {
+          bundleSnapshot = null;
+          bundleStat = null;
+          bundleLoaded = true;
+          return null;
+        }
+        throw error;
+      }
+    }
+    if (bundleLoaded) return bundleSnapshot;
+    return reloadBundle(false);
   }
 
   const activeStreams = new Set<() => void>();
@@ -424,28 +537,30 @@ export function createVersoServer({
       response.end(JSON.stringify({ error: "Forbidden host" }));
       return;
     }
-    let snapshot: ManifestSnapshot;
-    try {
-      snapshot = await getManifestSnapshot();
-    } catch (error) {
+    const snapshot = await getManifestSnapshot();
+    if (!snapshot.ok) {
       response.writeHead(500, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: (error as Error).message }));
+      response.end(JSON.stringify({ error: snapshot.error }));
       return;
     }
-    const { manifest, appOrigin, cors } = snapshot;
+    const { manifest, appOrigin, cors, manifestJson } = snapshot;
     const send = (status: number, payload: unknown, type = "application/json") => {
       response.writeHead(status, { "content-type": type, ...cors });
       response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
     };
     const url = new URL(request.url ?? "/", "http://verso.local");
-    if (request.method === "OPTIONS") return send(204, "", "text/plain");
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, { "content-type": "text/plain", "content-length": "0", ...cors });
+      response.end();
+      return;
+    }
     if (request.method === "POST" && request.headers.origin !== appOrigin) {
       return send(403, { error: `Only ${appOrigin} may run commands` });
     }
 
     if (request.method === "GET" && url.pathname === "/verso.js") {
       const bundle = await getBundle();
-      if (bundle === undefined) return send(404, "Run npm run build first", "text/plain");
+      if (bundle === null) return send(404, "Run npm run build first", "text/plain");
       const headers: Record<string, string> = {
         ...cors,
         vary: "origin, accept-encoding",
@@ -467,8 +582,12 @@ export function createVersoServer({
       return;
     }
     if (request.method === "GET" && url.pathname === "/manifest.json") {
-      response.writeHead(200, { "content-type": "application/json", ...cors });
-      response.end(snapshot.sanitizedJson);
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": String(manifestJson.byteLength),
+        ...cors,
+      });
+      response.end(manifestJson);
       return;
     }
     if (request.method === "GET" && url.pathname === "/evidence/stream") {
@@ -580,7 +699,7 @@ export function createVersoServer({
         state.timer = setTimeout(() => {
           state.timer = undefined;
           void processFile(filePath, sources, false);
-        }, WATCH_DEBOUNCE_MS);
+        }, EVIDENCE_WATCH_DEBOUNCE_MS);
       };
 
       const attachWatcher = async (filePath: string, sources: StreamSourceState[]) => {
@@ -679,8 +798,30 @@ export function createVersoServer({
     }
     send(404, { error: "Not found" });
   });
+  server.on("listening", () => {
+    startManifestWatcher();
+    startBundleWatcher();
+  });
+
   server.on("close", () => {
+    closed = true;
     for (const cleanup of [...activeStreams]) cleanup();
+    if (manifestDebounceTimer) {
+      clearTimeout(manifestDebounceTimer);
+      manifestDebounceTimer = null;
+    }
+    if (bundleDebounceTimer) {
+      clearTimeout(bundleDebounceTimer);
+      bundleDebounceTimer = null;
+    }
+    if (manifestWatcher) {
+      manifestWatcher.close();
+      manifestWatcher = null;
+    }
+    if (bundleWatcher) {
+      bundleWatcher.close();
+      bundleWatcher = null;
+    }
   });
   return server;
 }

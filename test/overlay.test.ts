@@ -19,6 +19,79 @@ import { hash, raw } from "./fixtures";
 
 if (!customElements.get("verso-overlay")) customElements.define("verso-overlay", VersoOverlay);
 
+interface MockMediaQuery {
+  matches: boolean;
+  media: string;
+  listeners: Set<(event: MediaQueryListEvent) => void>;
+  setMatches(next: boolean): void;
+  addEventListener: (type: string, listener: (event: MediaQueryListEvent) => void) => void;
+  removeEventListener: (type: string, listener: (event: MediaQueryListEvent) => void) => void;
+}
+
+function createMediaController(initial: { wide: boolean; coarse: boolean }) {
+  const queries = new Map<string, MockMediaQuery>();
+  const makeQuery = (media: string, matches: boolean): MockMediaQuery => {
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    const mq: MockMediaQuery = {
+      matches,
+      media,
+      listeners,
+      setMatches(next: boolean) {
+        if (mq.matches === next) return;
+        mq.matches = next;
+        for (const listener of [...listeners]) {
+          listener({ matches: next, media } as MediaQueryListEvent);
+        }
+      },
+      addEventListener(type, listener) {
+        if (type === "change") listeners.add(listener);
+      },
+      removeEventListener(type, listener) {
+        if (type === "change") listeners.delete(listener);
+      },
+    };
+    return mq;
+  };
+  queries.set("(min-width: 768px)", makeQuery("(min-width: 768px)", initial.wide));
+  queries.set("(pointer: coarse)", makeQuery("(pointer: coarse)", initial.coarse));
+
+  const stub = vi.fn((query: string) => {
+    if (!queries.has(query)) queries.set(query, makeQuery(query, false));
+    return queries.get(query) as unknown as MediaQueryList;
+  });
+  vi.stubGlobal("matchMedia", stub);
+  return {
+    wide: queries.get("(min-width: 768px)") as MockMediaQuery,
+    coarse: queries.get("(pointer: coarse)") as MockMediaQuery,
+  };
+}
+
+async function mountResponsiveOverlay(options: { wide?: boolean; coarse?: boolean; platform?: string } = {}) {
+  localStorage.clear();
+  (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
+  const media = createMediaController({ wide: options.wide ?? true, coarse: options.coarse ?? false });
+  if (options.platform !== undefined) {
+    Object.defineProperty(navigator, "platform", { value: options.platform, configurable: true });
+    Object.defineProperty(navigator, "userAgent", { value: options.platform, configurable: true });
+  }
+  const responsiveManifest = parseManifest(raw, hash);
+  const fetchSpy = vi.fn(async (input: string | URL) => {
+    const url = String(input);
+    if (url.endsWith("/manifest.json")) {
+      return { json: async () => responsiveManifest } as Response;
+    }
+    return { json: async () => ({ offset: 0, entries: [] }) } as Response;
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+  const el = document.createElement("verso-overlay") as VersoOverlay;
+  el.setAttribute("server", "http://127.0.0.1:4123");
+  document.body.append(el);
+  await vi.waitFor(() => {
+    expect(el.shadowRoot?.querySelector("[data-panel]")?.innerHTML).toContain(responsiveManifest.title);
+  });
+  return { el, root: el.shadowRoot as ShadowRoot, media };
+}
+
 const MANIFEST: Manifest = {
   version: 1,
   id: "test-checklist",
@@ -45,6 +118,131 @@ const MANIFEST: Manifest = {
       tags: [],
       evidence: [],
       hash: "hash-2",
+      actions: [],
+    },
+  ],
+};
+
+const A11Y_MANIFEST: Manifest = {
+  version: 1,
+  id: "test-a11y",
+  title: "Release checks",
+  app: "http://localhost:3000",
+  repo: "TimEvci/verso",
+  evidence: {},
+  items: [
+    {
+      id: "checkout",
+      title: "Checkout completes with a saved card",
+      pr: 1,
+      tags: ["money"],
+      steps: ["Open cart"],
+      expect: "Receipt shown",
+      evidence: [],
+      actions: [],
+      hash: "h1",
+    },
+    {
+      id: "login",
+      title: "Magic link signs the user in",
+      pr: 2,
+      tags: ["auth"],
+      steps: ["Request link"],
+      expect: "Dashboard loads",
+      evidence: [],
+      actions: [],
+      hash: "h2",
+    },
+    {
+      id: "export",
+      title: "Invoice history exports to CSV",
+      tags: [],
+      steps: ["Click export"],
+      expect: "CSV downloads",
+      evidence: [],
+      actions: [],
+      hash: "h3",
+    },
+  ],
+};
+
+function normalize(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function collectText(node: Node, { includeSr }: { includeSr: boolean }): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+  if (node.nodeType !== Node.ELEMENT_NODE) return "";
+  const el = node as Element;
+  if (el.getAttribute("aria-hidden") === "true") return "";
+  if (!includeSr && el.classList.contains("sr")) return "";
+  const parts: string[] = [];
+  for (const child of el.childNodes) {
+    const text = collectText(child, { includeSr });
+    if (text) parts.push(text);
+  }
+  return parts.join(el.matches(".launcher, .row, .row-text") ? " " : "");
+}
+
+function accessibleName(el: Element): string {
+  const ariaLabel = el.getAttribute("aria-label");
+  if (ariaLabel) return normalize(ariaLabel);
+  return normalize(collectText(el, { includeSr: true }));
+}
+
+function visibleText(el: Element): string {
+  return normalize(collectText(el, { includeSr: false }));
+}
+
+async function mountA11yOverlay(saved?: object): Promise<{ root: ShadowRoot; panel: HTMLElement }> {
+  localStorage.clear();
+  if (saved) localStorage.setItem(`verso:${A11Y_MANIFEST.id}`, JSON.stringify(saved));
+  (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL(A11Y_MANIFEST.app);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(JSON.stringify(A11Y_MANIFEST), { status: 200, headers: { "Content-Type": "application/json" } }),
+    ),
+  );
+  mount("http://127.0.0.1:4173");
+  const host = document.querySelector("verso-overlay") as VersoOverlay;
+  await vi.waitFor(() => {
+    expect(host.shadowRoot?.querySelector("[data-launcher]")).not.toBeNull();
+    const panel =
+      host.shadowRoot?.querySelector<HTMLElement>("[data-panel]") ??
+      document.querySelector<HTMLElement>("[data-panel]");
+    expect(panel?.querySelector("header.top")).not.toBeNull();
+  });
+  const root = host.shadowRoot as ShadowRoot;
+  const panel = (root.querySelector<HTMLElement>("[data-panel]") ??
+    document.querySelector<HTMLElement>("[data-panel]"))!;
+  return { root, panel };
+}
+const manifestFixture = {
+  version: 1,
+  id: "app-v1",
+  title: "App v1",
+  repo: "Owner/app",
+  app: "http://127.0.0.1:3000",
+  evidence: { emails: { file: "app.log", match: 'Sending Email to: (?<to>[^"\\s]+)', label: "Emails" } },
+  items: [
+    {
+      id: "invoices.recipients.send",
+      title: "Extra recipients get the invoice",
+      tags: ["money"],
+      steps: ["Send invoice"],
+      expect: "Two emails",
+      evidence: ["emails"],
+      actions: [],
+    },
+    {
+      id: "campaigns.unarchive.reconcile",
+      title: "Unarchive releases payouts",
+      tags: [],
+      steps: ["Unarchive"],
+      expect: "Released",
+      evidence: [],
       actions: [],
     },
   ],
@@ -118,9 +316,12 @@ async function mountOverlay(options: { records: Records; current?: number; detai
 
 afterEach(() => {
   while (mounted.length) mounted.pop()?.disconnectedCallback();
+  for (const el of document.querySelectorAll("verso-overlay")) el.remove();
+  for (const el of document.querySelectorAll("[data-ui-portal]")) el.remove();
   document.body.innerHTML = "";
   localStorage.clear();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("the overlay", () => {
@@ -289,6 +490,197 @@ describe("the overlay", () => {
     [3 * 3600, "3 h ago"],
   ])("says a vote %i seconds old is %s", (seconds, text) => {
     expect(ago(new Date(now.getTime() - seconds * 1000).toISOString(), now)).toBe(text);
+  });
+
+  it("renders the Help glyph without kbd and separates skip warnings from keyboard hints", async () => {
+    const { root } = await mountResponsiveOverlay({ wide: false, coarse: true, platform: "iPhone" });
+    const helpBtn = root.querySelector<HTMLButtonElement>('[data-do="help"]');
+    expect(helpBtn).not.toBeNull();
+    expect(helpBtn?.querySelector("kbd")).toBeNull();
+    expect(helpBtn?.textContent?.trim()).toBe("?");
+
+    // Open first check (tagged "money", so skip blocks release)
+    root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    const warning = root.querySelector(".foot .foot-warn");
+    expect(warning?.textContent).toBe("A skip here blocks the release");
+    expect(root.querySelector(".foot .foot-hint")).toBeNull();
+
+    // Open second check (no blocking tag)
+    root.querySelector<HTMLButtonElement>('[data-do="back"]')?.click();
+    root.querySelector<HTMLButtonElement>('[data-do="go:1"]')?.click();
+    expect(root.querySelector(".foot .foot-warn")).toBeNull();
+    expect(root.querySelector(".foot .foot-hint")).not.toBeNull();
+  });
+
+  it("adapts launcher, Help view, and fail validation copy for macOS, Windows/Linux, and touch", async () => {
+    // Windows/Linux
+    const win = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Win32" });
+    expect(win.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("aria-label")).toBe(false);
+    expect(win.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist (Alt+V)");
+    expect(win.root.querySelector(".launcher-label")?.textContent).toBe("Verso checklist AltV");
+    win.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    expect(win.root.querySelector(".help")?.textContent).toContain("AltV");
+    expect(win.root.querySelector(".help")?.textContent).toContain("CtrlEnter");
+    // Toggling single-key shortcuts off filters platform-formatted shortcuts and updates hint copy
+    win.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')?.click();
+    const filteredHelp = win.root.querySelector(".help")?.textContent ?? "";
+    expect(filteredHelp).toContain("AltV");
+    expect(filteredHelp).toContain("CtrlEnter");
+    expect(filteredHelp).toContain("Enter");
+    expect(filteredHelp).not.toContain("Next check");
+    win.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')?.click();
+    win.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    win.root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    win.root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
+    expect(win.root.querySelector(".error")?.textContent).toBe("Say what is wrong, then press Ctrl+Enter or Fail.");
+    win.el.remove();
+
+    // macOS
+    const mac = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "MacIntel" });
+    expect(mac.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist (⌥V)");
+    mac.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    expect(mac.root.querySelector(".help")?.textContent).toContain("⌥V");
+    expect(mac.root.querySelector(".help")?.textContent).toContain("⌘↵");
+    mac.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    mac.root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    mac.root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
+    expect(mac.root.querySelector(".error")?.textContent).toBe("Say what is wrong, then press ⌘↵ or Fail.");
+    mac.el.remove();
+
+    // Touch (coarse pointer)
+    const touch = await mountResponsiveOverlay({ wide: false, coarse: true, platform: "iPhone" });
+    expect(touch.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("aria-label")).toBe(false);
+    expect(touch.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist");
+    expect(touch.root.querySelector(".launcher-label")?.textContent).toBe("Verso checklist");
+    touch.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    const touchHelpEl = touch.root.querySelector<HTMLElement>("section.help[data-help]");
+    expect(touchHelpEl).not.toBeNull();
+    expect(touchHelpEl?.getAttribute("tabindex")).toBe("0");
+    expect(touchHelpEl?.getAttribute("aria-label")).toBe("Touch guide");
+    expect(touch.root.activeElement).toBe(touchHelpEl);
+    const touchHelp = touchHelpEl?.textContent ?? "";
+    expect(touchHelp).toContain("Reviewing on touch");
+    expect(touchHelp).not.toMatch(/[⌥⌘↵]/);
+    touch.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    touch.root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    touch.root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
+    expect(touch.root.querySelector(".error")?.textContent).toBe("Say what is wrong, then tap Fail.");
+  });
+
+  it("rebuilds the drawer shell across the 768px breakpoint while preserving state and cleans up listeners", async () => {
+    const { el, root, media } = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Linux x86_64" });
+    expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
+    expect(root.querySelector("ui-drawer-handle")).toBeNull();
+
+    // Select check 1, open detail, type unsaved note draft
+    root.querySelector<HTMLButtonElement>('[data-do="go:1"]')?.click();
+    const textarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    textarea.value = "Draft note before resize";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Resize below 768px -> switches to bottom sheet without losing detail, selection, or draft
+    media.wide.setMatches(false);
+    expect(root.querySelector("ui-drawer-content")?.classList.contains("sheet")).toBe(true);
+    expect(root.querySelector("ui-drawer-handle")).not.toBeNull();
+    expect(root.querySelector("ui-drawer")?.hasAttribute("default-open")).toBe(true);
+    expect(root.querySelector(".item-title")?.textContent).toBe("Unarchive releases payouts");
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
+
+    // Open Help and resize back above 768px -> preserves Help view and draft
+    root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    expect(root.querySelector(".help")).not.toBeNull();
+    media.wide.setMatches(true);
+    expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
+    expect(root.querySelector(".help")).not.toBeNull();
+
+    // Leave Help -> draft note is still preserved
+    root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
+
+    // Disconnecting unsubscribes both media-query listeners
+    expect(media.wide.listeners.size).toBe(1);
+    expect(media.coarse.listeners.size).toBe(1);
+    el.remove();
+    expect(media.wide.listeners.size).toBe(0);
+    expect(media.coarse.listeners.size).toBe(0);
+  });
+  it("derives .launcher accessible name from visible text with .sr context and hidden keycaps", async () => {
+    const { root } = await mountA11yOverlay();
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
+
+    expect(launcher.hasAttribute("aria-label")).toBe(false);
+    expect(launcher.getAttribute("aria-keyshortcuts")).toBe("Alt+V");
+
+    const kbds = [...launcher.querySelectorAll("kbd")];
+    expect(kbds.length).toBe(2);
+    for (const keycap of kbds) expect(keycap.getAttribute("aria-hidden")).toBe("true");
+
+    const name = accessibleName(launcher);
+    const visible = visibleText(launcher);
+    expect(visible).toContain("Verso");
+    expect(visible).toContain("0/3");
+    for (const token of visible.split(" ")) expect(name).toContain(token);
+    expect(name).toContain("checklist");
+    expect(name).toContain("checked");
+  });
+
+  it("derives .row accessible names from visible text and includes vote status via .sr", async () => {
+    const now = new Date().toISOString();
+    const { panel } = await mountA11yOverlay({
+      records: {
+        checkout: { vote: "fail", note: "Card declined", at: now, hash: "h1" },
+        login: { vote: "pass", at: now, hash: "h2" },
+      },
+      vars: {},
+      offsets: {},
+      current: 0,
+    });
+
+    const rows = [...panel.querySelectorAll<HTMLButtonElement>("button.row")];
+    expect(rows).toHaveLength(3);
+
+    for (const [index, row] of rows.entries()) {
+      expect(row.hasAttribute("aria-label")).toBe(false);
+      const keycap = row.querySelector("kbd");
+      expect(keycap?.getAttribute("aria-hidden")).toBe("true");
+
+      const name = accessibleName(row);
+      const visible = visibleText(row);
+      expect(name).toContain(visible);
+      expect(name).toContain(A11Y_MANIFEST.items[index]!.title);
+    }
+
+    expect(accessibleName(rows[0]!)).toContain("Card declined");
+    expect(accessibleName(rows[0]!)).toContain("Failed");
+    expect(accessibleName(rows[1]!)).toContain("Passed");
+    expect(accessibleName(rows[2]!)).toContain("Open");
+  });
+
+  it("derives .back accessible name from visible progress text with .sr label and Escape shortcut", async () => {
+    const { panel } = await mountA11yOverlay({ records: {}, vars: {}, offsets: {}, current: 0, detail: true });
+    const back = panel.querySelector<HTMLButtonElement>("button.back")!;
+
+    expect(back.hasAttribute("aria-label")).toBe(false);
+    expect(back.getAttribute("aria-keyshortcuts")).toBe("Escape");
+
+    const name = accessibleName(back);
+    const visible = visibleText(back);
+    expect(visible).toBe("1 of 3");
+    expect(name).toContain(visible);
+    expect(name).toContain("Back to all checks");
+
+    for (const keycap of panel.querySelectorAll(".vote kbd, .foot-actions kbd, .icon kbd")) {
+      expect(keycap.getAttribute("aria-hidden")).toBe("true");
+    }
+  });
+
+  it("keeps non-button shortcut <kbd> elements readable to assistive technology", async () => {
+    const { panel } = await mountA11yOverlay();
+    const footerHintKbds = [...panel.querySelectorAll(".list-foot > span:first-child kbd")];
+    expect(footerHintKbds.length).toBeGreaterThan(0);
+    for (const keycap of footerHintKbds) {
+      expect(keycap.hasAttribute("aria-hidden")).toBe(false);
+    }
   });
 
   it("persists single-key shortcut preference globally and degrades safely when storage fails", () => {
