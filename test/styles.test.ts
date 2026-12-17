@@ -3,6 +3,7 @@ import { overlayCss } from "../src/styles";
 
 const rule = (selector: string) =>
   overlayCss.match(new RegExp(`\\n${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`))?.[1] ?? "";
+const coarseBlock = () => overlayCss.match(/@media \(pointer: coarse\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
 
 const parseTokens = (block: string) => {
   const tokens: Record<string, string> = {};
@@ -41,6 +42,12 @@ describe("the overlay styles", () => {
     expect(rule(".btn.primary")).not.toMatch(/background/);
     expect(rule(".btn")).toMatch(/background: var\(--control\)/);
     expect(rule(".vote")).toMatch(/background: var\(--control\)/);
+  });
+
+  it("keeps .icon-glyph visible and wraps footer controls on coarse pointers", () => {
+    const coarse = coarseBlock();
+    expect(coarse).not.toMatch(/\.icon-glyph/);
+    expect(coarse).toMatch(/\.foot\s*\{\s*flex-wrap:\s*wrap;/);
   });
 
   it("insets the help panel focus ring so the drawer does not clip it", () => {

@@ -36,24 +36,77 @@ export interface KeyContext {
   onControl?: boolean;
 }
 
-export const SHORTCUTS: [keys: string[], label: string, singleKey?: boolean][] = [
-  [["⌥", "V"], "Open or close Verso"],
-  [["↵"], "Open the selected check"],
-  [["1–9"], "Open a check", true],
-  [["J"], "Next check", true],
-  [["K"], "Previous check", true],
-  [["P"], "Pass", true],
-  [["F"], "Fail (write a note first)", true],
-  [["S"], "Skip", true],
-  [["R"], "Create the start state", true],
-  [["A"], "Run the check's action", true],
-  [["O"], "Open the start page", true],
-  [["C"], "Copy results", true],
-  [["E"], "Save results to a file", true],
-  [["⌘", "↵"], "Fail with the note"],
-  [["Esc"], "Leave the note, go back to the list, or close"],
-  [["?"], "Show shortcuts", true],
-];
+export interface ShortcutEnv {
+  apple: boolean;
+  coarse: boolean;
+}
+
+export interface NavigatorLike {
+  platform?: string;
+  userAgent?: string;
+  userAgentData?: { platform?: string };
+}
+
+export function isApplePlatform(
+  nav: NavigatorLike | undefined = typeof navigator !== "undefined" ? (navigator as NavigatorLike) : undefined,
+): boolean {
+  const platform = nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "";
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+function resolveEnv(env?: Partial<ShortcutEnv>): ShortcutEnv {
+  return {
+    apple: env?.apple ?? isApplePlatform(),
+    coarse: env?.coarse ?? false,
+  };
+}
+
+export function formatShortcut(
+  id: "toggle" | "submitNote" | "enter",
+  env?: Partial<ShortcutEnv>,
+): { keys: string[]; text: string } {
+  const { apple } = resolveEnv(env);
+  if (id === "toggle") return apple ? { keys: ["⌥", "V"], text: "⌥V" } : { keys: ["Alt", "V"], text: "Alt+V" };
+  if (id === "submitNote")
+    return apple ? { keys: ["⌘", "↵"], text: "⌘↵" } : { keys: ["Ctrl", "Enter"], text: "Ctrl+Enter" };
+  return apple ? { keys: ["↵"], text: "↵" } : { keys: ["Enter"], text: "Enter" };
+}
+
+export function shortcutsFor(env?: Partial<ShortcutEnv>): [keys: string[], label: string, singleKey?: boolean][] {
+  const resolved = resolveEnv(env);
+  return [
+    [formatShortcut("toggle", resolved).keys, "Open or close Verso"],
+    [formatShortcut("enter", resolved).keys, "Open the selected check"],
+    [["1–9"], "Open a check", true],
+    [["J"], "Next check", true],
+    [["K"], "Previous check", true],
+    [["P"], "Pass", true],
+    [["F"], "Fail (write a note first)", true],
+    [["S"], "Skip", true],
+    [["R"], "Create the start state", true],
+    [["A"], "Run the check's action", true],
+    [["O"], "Open the start page", true],
+    [["C"], "Copy results", true],
+    [["E"], "Save results to a file", true],
+    [formatShortcut("submitNote", resolved).keys, "Fail with the note"],
+    [["Esc"], "Leave the note, go back to the list, or close"],
+    [["?"], "Show shortcuts", true],
+  ];
+}
+
+export function failNoteError(env?: Partial<ShortcutEnv>): string {
+  const resolved = resolveEnv(env);
+  if (resolved.coarse) return "Say what is wrong, then tap Fail.";
+  return `Say what is wrong, then press ${formatShortcut("submitNote", resolved).text} or Fail.`;
+}
+
+export function skipNoteError(env?: Partial<ShortcutEnv>): string {
+  const resolved = resolveEnv(env);
+  if (resolved.coarse) return "Skipping this check blocks the release. Add a note, then tap Skip.";
+  return `Skipping this check blocks the release. Add a note, then press ${formatShortcut("submitNote", resolved).text} or Skip.`;
+}
+
+export const SHORTCUTS: [keys: string[], label: string, singleKey?: boolean][] = shortcutsFor();
 
 const SPECIAL_KEYS: { [key: string]: KeyAction } = {
   arrowdown: { type: "next" },
