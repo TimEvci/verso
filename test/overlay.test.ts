@@ -1449,3 +1449,236 @@ describe("incremental evidence polling", () => {
     }
   });
 });
+
+describe("VersoOverlay drafts, setup state, and compact completion banner", () => {
+  const SERVER = "http://127.0.0.1:4173";
+  let manifest: Manifest;
+  let runResponse: {
+    code: number;
+    stdout: string;
+    stderr: string;
+    json?: { vars?: Record<string, string>; start?: string };
+  };
+  let assignSpy: ReturnType<typeof vi.fn<(url: string | URL) => void>>;
+
+  function makeDraftManifest(): Manifest {
+    return {
+      version: 1,
+      id: "example-v1",
+      title: "Example shop v1",
+      repo: "owner/shop",
+      app: "http://127.0.0.1:3000",
+      cwd: ".",
+      evidence: {
+        orders: {
+          label: "Orders the shop placed",
+          file: "shop.log",
+          match: "order placed: (?<order>\\d+) total=(?<total>\\S+)",
+        },
+      },
+      items: [
+        {
+          id: "checkout.coupon.applied",
+          hash: "h1",
+          title: "A coupon lowers the order total once",
+          pr: 1,
+          tags: ["money"],
+          setup: { id: "setup", label: "Create a cart with one item", run: "echo ok" },
+          steps: ["Open {{cart}}."],
+          expect: "Total is {{total}}.",
+          evidence: ["orders"],
+          actions: [],
+        },
+        {
+          id: "orders.list.empty-state",
+          hash: "h2",
+          title: "The order list explains an empty state",
+          tags: [],
+          start: "/orders?status=refunded",
+          steps: ["Open {{start}}."],
+          expect: "Shows empty state.",
+          evidence: [],
+          actions: [],
+        },
+      ],
+    };
+  }
+
+  async function flush() {
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  beforeEach(() => {
+    manifest = makeDraftManifest();
+    runResponse = { code: 0, stdout: "", stderr: "" };
+    localStorage.clear();
+    document.body.innerHTML = "";
+    (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    assignSpy = vi.fn<(url: string | URL) => void>();
+    vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return { json: async () => manifest };
+        if (url.includes("/evidence/")) {
+          const [, query] = url.split("?");
+          if (query?.includes("offset=")) return { json: async () => ({ offset: 0, entries: [], reset: false }) };
+          return { json: async () => ({ offset: 0 }) };
+        }
+        if (url.includes("/run/")) return { json: async () => runResponse };
+        if (url.endsWith("/results")) return { json: async () => ({ file: "results/example.md" }) };
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    if (!("showPopover" in HTMLElement.prototype)) {
+      Object.defineProperty(HTMLElement.prototype, "showPopover", { configurable: true, value: () => {} });
+      Object.defineProperty(HTMLElement.prototype, "hidePopover", { configurable: true, value: () => {} });
+    }
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function mountDraftOverlay(): Promise<VersoOverlay> {
+    const el = document.createElement("verso-overlay") as VersoOverlay;
+    el.setAttribute("server", SERVER);
+    document.body.append(el);
+    await flush();
+    return el;
+  }
+
+  it("renders a compact completion banner in detail view when all checks are voted", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {
+          "checkout.coupon.applied": { vote: "pass", hash: "h1", at: "2026-12-16T12:00:00Z" },
+          "orders.list.empty-state": { vote: "pass", hash: "h2", at: "2026-12-16T12:00:00Z" },
+        },
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot!;
+    const banner = root.querySelector(".detail .finished.compact");
+    expect(banner?.className).toBe("finished compact pass");
+    expect(banner?.querySelector("strong")?.textContent).toBe("Ready to release");
+    expect(banner?.querySelector('[data-do="save"]')).not.toBeNull();
+
+    // Blocking skip shows release blocked in compact detail banner too
+    root.querySelector<HTMLButtonElement>('[data-do="vote:skip"]')!.click();
+    await flush();
+
+    const blockedBanner = root.querySelector(".detail .finished.compact");
+    expect(blockedBanner?.className).toBe("finished compact fail");
+    expect(blockedBanner?.querySelector("strong")?.textContent).toBe("Release blocked: 1 blocking skip");
+  });
+
+  it("persists draft notes across navigate reloads and clears them when emptied or voted", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: { "checkout.coupon.applied": { start: "/cart/42", cart: "/cart/42", coupon: "WELCOME10" } },
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const first = await mountDraftOverlay();
+    const firstRoot = first.shadowRoot!;
+    const textarea = firstRoot.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    textarea.value = "Coupon applied twice";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const savedAfterInput = JSON.parse(localStorage.getItem("verso:example-v1")!);
+    expect(savedAfterInput.drafts["checkout.coupon.applied"]).toBe("Coupon applied twice");
+
+    textarea.value = "Coupon applied twice on refresh";
+    firstRoot.querySelector<HTMLAnchorElement>('a[data-nav][href="/cart/42"]')!.click();
+    expect(assignSpy).toHaveBeenCalledWith("/cart/42");
+
+    const savedAfterNav = JSON.parse(localStorage.getItem("verso:example-v1")!);
+    expect(savedAfterNav.drafts["checkout.coupon.applied"]).toBe("Coupon applied twice on refresh");
+
+    first.remove();
+    const second = await mountDraftOverlay();
+    const secondRoot = second.shadowRoot!;
+    const restored = secondRoot.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    expect(restored.value).toBe("Coupon applied twice on refresh");
+
+    restored.value = "";
+    restored.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(JSON.parse(localStorage.getItem("verso:example-v1")!).drafts["checkout.coupon.applied"]).toBeUndefined();
+
+    restored.value = "Total did not discount";
+    restored.dispatchEvent(new Event("input", { bubbles: true }));
+    secondRoot.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+    await flush();
+
+    const savedAfterVote = JSON.parse(localStorage.getItem("verso:example-v1")!);
+    expect(savedAfterVote.drafts["checkout.coupon.applied"]).toBeUndefined();
+    expect(savedAfterVote.records["checkout.coupon.applied"].note).toBe("Total did not discount");
+  });
+
+  it("tracks setup completion without vars.start, falls back to Ready copy, and never reads vars.brand", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    runResponse = { code: 0, stdout: "", stderr: "", json: { vars: { coupon: "WELCOME10", total: "9.00" } } };
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot!;
+
+    expect(root.querySelector(".start")?.classList.contains("ready")).toBe(false);
+    root.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')!.click();
+    await flush();
+
+    expect(root.querySelector(".start")?.classList.contains("ready")).toBe(true);
+    expect(root.querySelector(".start-title")?.textContent).toBe("Start state ready");
+    expect(root.querySelector(".start-sub")?.textContent).toBe("coupon: WELCOME10 · total: 9.00");
+    expect(root.querySelector(".start a[data-nav]")).toBeNull();
+    expect(root.querySelector('[data-do="setup:setup"]')?.textContent).toContain("Recreate");
+    expect(JSON.parse(localStorage.getItem("verso:example-v1")!).setupDone["checkout.coupon.applied"]).toBe(true);
+
+    runResponse = { code: 0, stdout: "", stderr: "" };
+    root.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')!.click();
+    await flush();
+
+    expect(root.querySelector(".start")?.classList.contains("ready")).toBe(true);
+    expect(root.querySelector(".start-sub")?.textContent).toBe("Ready");
+    expect(root.querySelector(".start a[data-nav]")).toBeNull();
+
+    runResponse = {
+      code: 0,
+      stdout: "",
+      stderr: "",
+      json: { start: "/cart/42", vars: { brand: "SecretBrand", coupon: "WELCOME10" } },
+    };
+    root.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')!.click();
+    await flush();
+
+    expect(root.querySelector(".start-sub")?.textContent).toBe("/cart/42");
+    expect(root.querySelector(".start-sub")?.textContent).not.toContain("SecretBrand");
+    expect(root.querySelector('.start a[data-nav][href="/cart/42"]')).not.toBeNull();
+  });
+});

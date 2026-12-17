@@ -175,6 +175,7 @@ ui-drawer-handle button::after { content: ""; position: absolute; left: 12px; ri
 .verdict.fail, .verdict.skip.blocked, .finished.fail { --tone: var(--fail); }
 .verdict.skip { --tone: var(--skip); }
 .finished { --tone: var(--pass); align-items: center; margin: 2px 12px 6px; padding: 10px 10px 10px 12px; }
+.finished.compact { margin: 0; padding: 7px 8px 7px 10px; }
 .verdict .status, .finished .status { padding-top: 1px; }
 .verdict strong, .finished strong { color: var(--text); font-weight: 600; }
 .verdict-text { display: grid; gap: 2px; }
