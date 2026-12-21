@@ -522,7 +522,7 @@ describe("the overlay", () => {
     // Windows/Linux
     const win = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Win32" });
     expect(win.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("aria-label")).toBe(false);
-    expect(win.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist (Alt+V)");
+    expect(win.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("title")).toBe(false);
     expect(win.root.querySelector(".launcher-label")?.textContent).toBe("Verso checklist AltV");
     win.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
     expect(win.root.querySelector(".help")?.textContent).toContain("AltV");
@@ -543,7 +543,8 @@ describe("the overlay", () => {
 
     // macOS
     const mac = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "MacIntel" });
-    expect(mac.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist (⌥V)");
+    expect(mac.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("title")).toBe(false);
+    expect(mac.root.querySelector(".launcher-label")?.textContent).toBe("Verso checklist ⌥V");
     mac.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
     expect(mac.root.querySelector(".help")?.textContent).toContain("⌥V");
     expect(mac.root.querySelector(".help")?.textContent).toContain("⌘↵");
@@ -556,7 +557,7 @@ describe("the overlay", () => {
     // Touch (coarse pointer)
     const touch = await mountResponsiveOverlay({ wide: false, coarse: true, platform: "iPhone" });
     expect(touch.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("aria-label")).toBe(false);
-    expect(touch.root.querySelector<HTMLElement>("[data-launcher]")?.title).toBe("Verso checklist");
+    expect(touch.root.querySelector<HTMLElement>("[data-launcher]")?.hasAttribute("title")).toBe(false);
     expect(touch.root.querySelector(".launcher-label")?.textContent).toBe("Verso checklist");
     touch.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
     const touchHelpEl = touch.root.querySelector<HTMLElement>("section.help[data-help]");
@@ -628,6 +629,106 @@ describe("the overlay", () => {
     for (const token of visible.split(" ")) expect(name).toContain(token);
     expect(name).toContain("checklist");
     expect(name).toContain("checked");
+  });
+
+  it("dismisses the collapsed launcher tooltip on Escape without hijacking host Escape when hidden", async () => {
+    const { el, root } = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Linux x86_64" });
+    const drawer = root.querySelector("ui-drawer") as HTMLElement & { open: boolean };
+    drawer.open = false;
+    drawer.dispatchEvent(new CustomEvent("openchange", { detail: { value: false } }));
+
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
+    expect(launcher.hasAttribute("title")).toBe(false);
+
+    let hostEscapes = 0;
+    const onHostKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") hostEscapes++;
+    };
+    document.addEventListener("keydown", onHostKey);
+
+    try {
+      // Closed & tooltip not visible -> Escape passes through to host page
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+      );
+      expect(hostEscapes).toBe(1);
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(false);
+
+      // Hover launcher -> Escape dismisses tooltip without reaching host page
+      launcher.dispatchEvent(new MouseEvent("mouseenter"));
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+      );
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(true);
+      expect(hostEscapes).toBe(1);
+
+      // Subsequent Escape while already dismissed passes through to host page
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+      );
+      expect(hostEscapes).toBe(2);
+
+      // Re-rendering while hovered and dismissed preserves data-tooltip-dismissed
+      (el as unknown as { render(): void }).render();
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(true);
+
+      // Pointer leaving clears data-tooltip-dismissed
+      launcher.dispatchEvent(new MouseEvent("mouseleave"));
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(false);
+
+      // Focusing launcher -> Escape dismisses tooltip without moving focus, blur clears it
+      launcher.focus();
+      launcher.dispatchEvent(new FocusEvent("focus"));
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+      );
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(true);
+      expect(root.activeElement).toBe(launcher);
+      expect(hostEscapes).toBe(2);
+
+      launcher.blur();
+      launcher.dispatchEvent(new FocusEvent("blur"));
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(false);
+
+      // Opening the drawer clears dismissed state
+      launcher.dispatchEvent(new MouseEvent("mouseenter"));
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+      );
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(true);
+      drawer.open = true;
+      drawer.dispatchEvent(new CustomEvent("openchange", { detail: { value: true } }));
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(false);
+    } finally {
+      document.removeEventListener("keydown", onHostKey);
+      el.remove();
+    }
+  });
+
+  it("does not treat mouseenter as a visible tooltip on coarse pointers", async () => {
+    const { el, root } = await mountResponsiveOverlay({ wide: false, coarse: true, platform: "iPhone" });
+    const drawer = root.querySelector("ui-drawer") as HTMLElement & { open: boolean };
+    drawer.open = false;
+    drawer.dispatchEvent(new CustomEvent("openchange", { detail: { value: false } }));
+
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
+    let hostEscapes = 0;
+    const onHostKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") hostEscapes++;
+    };
+    document.addEventListener("keydown", onHostKey);
+
+    try {
+      launcher.dispatchEvent(new MouseEvent("mouseenter"));
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+      );
+      expect(launcher.hasAttribute("data-tooltip-dismissed")).toBe(false);
+      expect(hostEscapes).toBe(1);
+    } finally {
+      document.removeEventListener("keydown", onHostKey);
+      el.remove();
+    }
   });
 
   it("derives .row accessible names from visible text and includes vote status via .sr", async () => {
@@ -1516,7 +1617,11 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     localStorage.clear();
     document.body.innerHTML = "";
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
-    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
     assignSpy = vi.fn<(url: string | URL) => void>();
     vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
     vi.stubGlobal(

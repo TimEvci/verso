@@ -172,4 +172,28 @@ describe("the overlay styles", () => {
     expect(highContrast).toMatch(/outline-width:\s*3px/);
     expect(highContrast).toMatch(/outline-color:\s*var\(--text\)/);
   });
+
+  it("makes .launcher-label hoverable across the 8px gap and dismissible without blocking hidden clicks", () => {
+    const label = rule(".launcher-label");
+    expect(label).toMatch(/opacity:\s*0/);
+    expect(label).toMatch(/pointer-events:\s*none/);
+
+    const bridge = rule(".launcher-label::after");
+    expect(bridge).toMatch(/content:\s*""/);
+    expect(bridge).toMatch(/left:\s*100%/);
+    expect(bridge).toMatch(/width:\s*(?:[89]|1\d)px/);
+
+    const focusRule = rule(".launcher:not([data-tooltip-dismissed]):focus-visible .launcher-label");
+    expect(focusRule).toMatch(/opacity:\s*1/);
+    expect(focusRule).toMatch(/pointer-events:\s*auto/);
+
+    const hoverMedia = overlayCss.match(/@media \(hover: hover\) \{([^}]*\{[^}]*\}[^}]*)\}/)?.[1] ?? "";
+    expect(hoverMedia).toMatch(
+      /\.launcher:not\(\[data-tooltip-dismissed\]\):hover \.launcher-label\s*\{[^}]*opacity:\s*1[^}]*pointer-events:\s*auto/,
+    );
+
+    const dismissed = rule(".launcher[data-tooltip-dismissed] .launcher-label");
+    expect(dismissed).toMatch(/opacity:\s*0/);
+    expect(dismissed).toMatch(/pointer-events:\s*none/);
+  });
 });
