@@ -90,7 +90,9 @@ describe("the overlay styles", () => {
     expect(coarse).toMatch(/\.row\s*\{[^}]*min-height:\s*var\(--target-min\)/);
     expect(coarse).toMatch(/\.btn,\s*\.vote,\s*\.icon\s*\{[^}]*min-height:\s*var\(--target-min\)/);
     expect(coarse).toMatch(/\.icon\s*\{[^}]*width:\s*var\(--target-min\)/);
+    expect(coarse).toMatch(/\.switch::before\s*\{[^}]*width:\s*var\(--target-min\)[^}]*height:\s*var\(--target-min\)/);
     expect(coarse).toMatch(/\.note textarea\s*\{[^}]*min-height:\s*var\(--target-min\)/);
+    expect(rule(".help ul + .help-setting")).toMatch(/margin-top:\s*12px/);
 
     for (const selector of [".back", ".pr", ".link", "ui-drawer-handle button"]) {
       const body = rule(selector);
