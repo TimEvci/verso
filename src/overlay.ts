@@ -225,12 +225,16 @@ export class VersoOverlay extends HTMLElement {
   private coarseQuery?: MediaQueryList;
   private shellWide?: boolean;
   private connectGen = 0;
+  private connected = false;
   private focusFrame = 0;
   private lastView?: { itemId: string; mode: ViewMode };
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
   private readonly onWideChange = () => this.onViewportChange();
   private readonly onPointerChange = () => this.render();
+  private readonly onVisibilityChange = () => {
+    void this.syncEvidencePolling();
+  };
 
   get server(): string {
     return this.getAttribute("server") ?? "";
@@ -268,18 +272,21 @@ export class VersoOverlay extends HTMLElement {
       if (target.matches("textarea[data-note]")) this.setDraft(this.item.id, (target as HTMLTextAreaElement).value);
     });
     document.addEventListener("keydown", this.onKey, true);
-    this.poll = setInterval(() => this.refreshEvidence(), 2000);
-    await this.refreshEvidence();
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
+    this.connected = true;
+    await this.syncEvidencePolling();
   }
 
   disconnectedCallback() {
     this.connectGen++;
-    clearInterval(this.poll);
+    this.connected = false;
+    this.stopEvidencePolling();
     if (this.focusFrame) {
       cancelAnimationFrame(this.focusFrame);
       this.focusFrame = 0;
     }
     document.removeEventListener("keydown", this.onKey, true);
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.wideQuery?.removeEventListener("change", this.onWideChange);
     this.coarseQuery?.removeEventListener("change", this.onPointerChange);
   }
@@ -323,6 +330,7 @@ export class VersoOverlay extends HTMLElement {
     drawer.open = open;
     this.saved.folded = !open;
     this.persist();
+    void this.syncEvidencePolling();
     if (open) this.schedulePanelFocus();
   }
 
@@ -396,6 +404,7 @@ export class VersoOverlay extends HTMLElement {
     this.persist();
     this.render();
     this.focusCurrentRow();
+    void this.syncEvidencePolling();
   }
 
   private handleKey(event: KeyboardEvent) {
@@ -431,6 +440,7 @@ export class VersoOverlay extends HTMLElement {
         if (this.help) {
           this.help = false;
           this.render();
+          void this.syncEvidencePolling();
           return this.focusCurrentRow();
         }
         if (this.saved.detail) return this.showDetail(false);
@@ -467,6 +477,7 @@ export class VersoOverlay extends HTMLElement {
       case "help":
         this.help = !this.help;
         this.render();
+        void this.syncEvidencePolling();
         return this.focusCurrentRow();
     }
   }
@@ -490,8 +501,45 @@ export class VersoOverlay extends HTMLElement {
     this.persist();
   }
 
+  private shouldPollEvidence(): boolean {
+    return Boolean(
+      this.connected &&
+        this.manifest &&
+        !this.saved.folded &&
+        this.saved.detail &&
+        !this.help &&
+        !document.hidden &&
+        document.visibilityState !== "hidden" &&
+        this.item.evidence.length > 0,
+    );
+  }
+
+  private stopEvidencePolling() {
+    if (this.poll !== undefined) {
+      clearInterval(this.poll);
+      this.poll = undefined;
+    }
+  }
+
+  private syncEvidencePolling(forceRefresh = false): Promise<void> {
+    if (!this.shouldPollEvidence()) {
+      this.stopEvidencePolling();
+      return Promise.resolve();
+    }
+    const wasInactive = this.poll === undefined;
+    if (wasInactive) {
+      this.poll = setInterval(() => {
+        void this.refreshEvidence();
+      }, 2000);
+    }
+    if (wasInactive || forceRefresh) {
+      return this.refreshEvidence();
+    }
+    return Promise.resolve();
+  }
+
   private async refreshEvidence() {
-    if (!this.manifest || this.item.evidence.length === 0) return;
+    if (!this.shouldPollEvidence()) return;
     const gen = this.evidenceGen;
     if (this.refreshingGen === gen) return;
     this.refreshingGen = gen;
@@ -589,6 +637,7 @@ export class VersoOverlay extends HTMLElement {
       this.saved.detail = true;
       this.render();
       this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.focus({ preventScroll: true });
+      void this.syncEvidencePolling();
     }
   }
 
@@ -606,7 +655,7 @@ export class VersoOverlay extends HTMLElement {
     this.persist();
     this.render();
     if (focus) this.focusCurrentRow();
-    void this.refreshEvidence();
+    void this.syncEvidencePolling(true);
   }
 
   private navigate(href: string) {
@@ -620,6 +669,7 @@ export class VersoOverlay extends HTMLElement {
     }
     this.saved.folded = true;
     this.persist();
+    void this.syncEvidencePolling();
     location.assign(safe);
   }
 
@@ -706,10 +756,11 @@ export class VersoOverlay extends HTMLElement {
     const noteFocused = noteEl !== null && this.root.activeElement === noteEl;
     const selectionStart = noteFocused ? noteEl.selectionStart : null;
     const selectionEnd = noteFocused ? noteEl.selectionEnd : null;
-    if (noteEl) this.drafts[this.item.id] = noteEl.value;
+    if (noteEl) this.setDraft(this.item.id, noteEl.value);
     if (this.drawer) this.saved.folded = !this.isOpen;
     this.shell();
     this.render();
+    void this.syncEvidencePolling();
     if (noteFocused) {
       const nextNote = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
       if (nextNote) {
@@ -742,6 +793,7 @@ export class VersoOverlay extends HTMLElement {
       const open = (event as CustomEvent<{ value: boolean }>).detail.value;
       this.saved.folded = !open;
       this.persist();
+      void this.syncEvidencePolling();
       if (open) this.schedulePanelFocus();
     });
   }
