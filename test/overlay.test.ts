@@ -1102,6 +1102,61 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(140);
   });
 
+  it("mounts Copy, Save, and action toasts inside .dock rather than .detail while preserving scrollTop", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+    root.querySelector<HTMLElement>(".detail")!.scrollTop = 180;
+
+    // Action command toast mounts in .dock after .foot
+    root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')!.click();
+    await flushMicrotasks();
+    let dock = root.querySelector<HTMLElement>(".dock")!;
+    let toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(toast?.textContent).toBe("pong");
+    expect(dock.lastElementChild).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+    expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(180);
+
+    // Copy toast mounts in .dock after .foot
+    root.querySelector<HTMLButtonElement>('[data-do="copy"]')!.click();
+    await flushMicrotasks();
+    dock = root.querySelector<HTMLElement>(".dock")!;
+    toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(toast?.textContent).toBe("Results copied as Markdown.");
+    expect(dock.lastElementChild).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+    expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(180);
+
+    // Save toast mounts in .dock after .foot
+    root.querySelector<HTMLButtonElement>('[data-do="save"]')!.click();
+    await flushMicrotasks();
+    dock = root.querySelector<HTMLElement>(".dock")!;
+    toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(toast?.textContent).toBe("Results saved to verso-results.md");
+    expect(dock.lastElementChild).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+    expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(180);
+  });
+
+  it("keeps .error at the top of .dock and .toast below .foot when both are present", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+
+    root.querySelector<HTMLButtonElement>('[data-do="copy"]')!.click();
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+
+    const dock = root.querySelector<HTMLElement>(".dock")!;
+    const error = dock.querySelector<HTMLElement>('p.error[role="alert"]');
+    const foot = dock.querySelector<HTMLElement>(".foot");
+    const toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(error).toBeTruthy();
+    expect(foot).toBeTruthy();
+    expect(toast?.textContent).toBe("Results copied as Markdown.");
+    expect(dock.firstElementChild).toBe(error);
+    expect(dock.lastElementChild).toBe(toast);
+    expect(foot!.nextElementSibling).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+  });
+
   it("preserves list scrollTop on toast in list view", async () => {
     const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
     root.querySelector<HTMLElement>(".list")!.scrollTop = 95;
