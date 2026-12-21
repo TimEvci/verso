@@ -1682,3 +1682,382 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     expect(root.querySelector('.start a[data-nav][href="/cart/42"]')).not.toBeNull();
   });
 });
+
+describe("shadow-root live announcer", () => {
+  const SERVER = "http://127.0.0.1:4173";
+  const liveManifest = parseManifest(
+    {
+      ...raw,
+      app: "http://127.0.0.1:3000",
+      items: [
+        {
+          id: "invoices.recipients.send",
+          title: "Extra recipients get the invoice",
+          tags: ["money"],
+          setup: { id: "seed", label: "Create invoice", run: "echo seed" },
+          steps: ["Send invoice"],
+          expect: "Two emails",
+          evidence: ["emails"],
+          actions: [{ id: "ping", label: "Run ping", run: "echo ping" }],
+        },
+        {
+          id: "campaigns.unarchive.reconcile",
+          title: "Unarchive releases payouts",
+          tags: [],
+          steps: ["Unarchive"],
+          expect: "Released",
+          evidence: [],
+          actions: [],
+        },
+      ],
+    },
+    hash,
+  );
+
+  function tick() {
+    return new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
+  async function mountLiveOverlay(
+    options: {
+      manifest?: Manifest;
+      saved?: Record<string, unknown>;
+      wide?: boolean;
+      onFetch?: (url: string, init?: RequestInit) => Promise<Response> | Response;
+    } = {},
+  ) {
+    localStorage.clear();
+    document.body.innerHTML = "";
+    (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
+    const proto = HTMLElement.prototype as HTMLElement & { showPopover?: () => void; hidePopover?: () => void };
+    proto.showPopover ??= () => {};
+    proto.hidePopover ??= () => {};
+    Element.prototype.getAnimations = () => [];
+    Element.prototype.scrollIntoView = () => {};
+    const media = createMediaController({ wide: options.wide ?? true, coarse: false });
+    const clipboardWrite = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: clipboardWrite },
+      configurable: true,
+    });
+    const activeManifest = options.manifest ?? liveManifest;
+    if (options.saved) {
+      localStorage.setItem(`verso:${activeManifest.id}`, JSON.stringify(options.saved));
+    }
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (options.onFetch) {
+        const custom = await options.onFetch(url, init);
+        if (custom) return custom;
+      }
+      if (url.endsWith("/manifest.json")) return jsonResponse(activeManifest);
+      if (url.includes("/evidence/")) return jsonResponse({ offset: 0, entries: [], reset: false });
+      if (url.endsWith("/results")) return jsonResponse({ file: "results/app-v1.md" });
+      if (url.includes("/run/") && url.endsWith("/seed")) {
+        return jsonResponse({ code: 0, stdout: "", stderr: "", json: { start: "/invoices/1", vars: {} } });
+      }
+      if (url.includes("/run/") && url.endsWith("/ping")) {
+        return jsonResponse({ code: 0, stdout: "pong ok", stderr: "" });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      refreshEvidence: (announceUpdates?: boolean) => Promise<void>;
+    };
+    el.setAttribute("server", SERVER);
+    document.body.append(el);
+    await vi.waitFor(() => {
+      expect(el.shadowRoot?.querySelector("[data-panel] header.top")).not.toBeNull();
+    });
+    await tick();
+    return { el, root: el.shadowRoot as ShadowRoot, media, fetchMock, clipboardWrite, manifest: activeManifest };
+  }
+
+  it("mounts a single persistent [data-live] node outside portal/panel and keeps identity across render and 768px switches", async () => {
+    const { el, root, media } = await mountLiveOverlay({ wide: true });
+    const liveNodes = root.querySelectorAll("[data-live]");
+    expect(liveNodes).toHaveLength(1);
+    const live = liveNodes[0] as HTMLElement;
+    expect(live.parentNode).toBe(root);
+    expect(live.closest("[data-portal]")).toBeNull();
+    expect(live.closest("[data-panel]")).toBeNull();
+    expect(live.classList.contains("sr")).toBe(true);
+    expect(live.getAttribute("role")).toBe("status");
+    expect(live.getAttribute("aria-live")).toBe("polite");
+    expect(live.getAttribute("aria-atomic")).toBe("true");
+    expect(live.textContent).toBe("");
+
+    // Render and navigate between rows: node identity preserved, no stale announcements
+    root.querySelector<HTMLButtonElement>('[data-do="go:1"]')?.click();
+    await tick();
+    expect(root.querySelector("[data-live]")).toBe(live);
+    expect(live.textContent).toBe("");
+
+    // Switch below 768px and back above 768px: node identity still preserved
+    media.wide.setMatches(false);
+    expect(root.querySelectorAll("[data-live]")).toHaveLength(1);
+    expect(root.querySelector("[data-live]")).toBe(live);
+
+    media.wide.setMatches(true);
+    expect(root.querySelectorAll("[data-live]")).toHaveLength(1);
+    expect(root.querySelector("[data-live]")).toBe(live);
+
+    el.remove();
+  });
+
+  it("does not announce stale completion state on initial load, and announces completion and verdict changes without moving focus", async () => {
+    const preDone = await mountLiveOverlay({
+      saved: {
+        records: {
+          "invoices.recipients.send": {
+            vote: "pass",
+            hash: liveManifest.items[0]?.hash ?? "",
+            at: "2026-12-16T12:00:00Z",
+          },
+          "campaigns.unarchive.reconcile": {
+            vote: "pass",
+            hash: liveManifest.items[1]?.hash ?? "",
+            at: "2026-12-16T12:00:00Z",
+          },
+        },
+        vars: {},
+        offsets: { "invoices.recipients.send:emails": 0 },
+        current: 0,
+        detail: true,
+      },
+    });
+    const preLive = preDone.root.querySelector<HTMLElement>("[data-live]");
+    expect(preLive?.textContent).toBe("");
+    preDone.el.remove();
+
+    // Start with item 0 passed and item 1 open, currently on item 1 in detail view
+    const { root } = await mountLiveOverlay({
+      saved: {
+        records: {
+          "invoices.recipients.send": {
+            vote: "pass",
+            hash: liveManifest.items[0]?.hash ?? "",
+            at: "2026-12-16T12:00:00Z",
+          },
+        },
+        vars: {},
+        offsets: { "invoices.recipients.send:emails": 0 },
+        current: 1,
+        detail: true,
+      },
+    });
+    // Ensure hash matches manifest item 0
+    const live = root.querySelector<HTMLElement>("[data-live]");
+    expect(live?.textContent).toBe("");
+
+    // Vote Pass on final open check -> announces Ready to release without moving focus
+    const passBtn = root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]');
+    passBtn?.focus();
+    passBtn?.click();
+    await tick();
+    expect(live?.textContent).toBe("Ready to release");
+    expect(root.activeElement?.getAttribute("data-do")).toBe("vote:pass");
+
+    // Re-voting Pass keeps the same verdict -> no redundant change
+    if (live) live.textContent = "";
+    root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]')?.click();
+    await tick();
+    expect(live?.textContent).toBe("");
+
+    // Change verdict on item 0 to blocking skip -> announces Release blocked
+    root.querySelector<HTMLButtonElement>('[data-do="back"]')?.click();
+    root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    await tick();
+    expect(live?.textContent).toBe("");
+
+    const skipBtn = root.querySelector<HTMLButtonElement>('[data-do="vote:skip"]');
+    skipBtn?.focus();
+    skipBtn?.click();
+    await tick();
+    expect(live?.textContent).toBe("Release blocked: 1 blocking skip");
+  });
+
+  it("announces setup start, setup ready, and non-empty action output without moving focus or duplicating error alerts", async () => {
+    const setupDeferred = deferred<Response>();
+    let actionPayload: { code: number; stdout: string; stderr: string } = {
+      code: 0,
+      stdout: "pong ok",
+      stderr: "",
+    };
+    const { root } = await mountLiveOverlay({
+      saved: {
+        records: {},
+        vars: {},
+        offsets: { "invoices.recipients.send:emails": 0 },
+        current: 0,
+        detail: true,
+      },
+      onFetch: async (url) => {
+        if (url.endsWith("/run/invoices.recipients.send/seed")) return setupDeferred.promise;
+        if (url.endsWith("/run/invoices.recipients.send/ping")) return jsonResponse(actionPayload);
+        return undefined as unknown as Response;
+      },
+    });
+    const live = root.querySelector<HTMLElement>("[data-live]");
+    const panel = root.querySelector<HTMLElement>("[data-panel]");
+
+    // Start setup
+    const setupBtn = root.querySelector<HTMLButtonElement>('[data-do="setup:seed"]');
+    setupBtn?.focus();
+    setupBtn?.click();
+    await tick();
+    expect(live?.textContent).toBe("Creating start state...");
+    expect(panel?.contains(root.activeElement)).toBe(true);
+
+    // Finish setup
+    setupDeferred.resolve(jsonResponse({ code: 0, stdout: "", stderr: "", json: { start: "/invoices/1", vars: {} } }));
+    await flushMicrotasks();
+    await tick();
+    expect(live?.textContent).toBe("Start state ready");
+    expect(panel?.contains(root.activeElement)).toBe(true);
+
+    // Non-empty action output announces
+    root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')?.click();
+    await flushMicrotasks();
+    await tick();
+    expect(live?.textContent).toBe("pong ok");
+
+    // Empty action output does not announce
+    if (live) live.textContent = "";
+    actionPayload = { code: 0, stdout: "   \n", stderr: "" };
+    root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')?.click();
+    await flushMicrotasks();
+    await tick();
+    expect(live?.textContent).toBe("");
+
+    // Failed command renders role="alert" and does not announce in [data-live]
+    actionPayload = { code: 1, stdout: "", stderr: "boom" };
+    root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')?.click();
+    await flushMicrotasks();
+    await tick();
+    expect(root.querySelector('p.error[role="alert"]')?.textContent).toContain("ping failed");
+    expect(live?.textContent).toBe("");
+  });
+
+  it("announces evidence arrivals on poll and Clear without putting aria-live on [data-evidence]", async () => {
+    let poll = 0;
+    const { el, root } = await mountLiveOverlay({
+      saved: {
+        records: {},
+        vars: {},
+        offsets: { "invoices.recipients.send:emails": 10 },
+        current: 0,
+        detail: true,
+      },
+      onFetch: async (url) => {
+        if (url.endsWith("/evidence/emails")) return jsonResponse({ offset: 200, entries: [] });
+        if (url.includes("/evidence/emails?offset=")) {
+          poll++;
+          if (poll === 1) {
+            return jsonResponse({
+              offset: 40,
+              entries: [{ text: "Sending Email to: alice", groups: { to: "alice" } }],
+              reset: false,
+            });
+          }
+          if (poll === 2) {
+            return jsonResponse({
+              offset: 80,
+              entries: [{ text: "Sending Email to: bob", groups: { to: "bob" } }],
+              reset: false,
+            });
+          }
+          return jsonResponse({
+            offset: 20,
+            entries: [{ text: "Sending Email to: fresh", groups: { to: "fresh" } }],
+            reset: true,
+          });
+        }
+        return undefined as unknown as Response;
+      },
+    });
+    const live = root.querySelector<HTMLElement>("[data-live]");
+    const evidenceEl = root.querySelector<HTMLElement>("[data-evidence]");
+    expect(evidenceEl?.getAttribute("role")).toBeNull();
+    expect(evidenceEl?.getAttribute("aria-live")).toBeNull();
+
+    // Initial load had pre-existing entry "alice" -> must NOT announce stale state on page load
+    expect(live?.textContent).toBe("");
+
+    // Poll 2 appends "bob" -> announces concise count summary
+    await el.refreshEvidence();
+    await tick();
+    expect(live?.textContent).toBe("Emails: 1 new (2 total)");
+
+    // Poll 3 resets with "fresh" -> announces updated count summary
+    await el.refreshEvidence();
+    await tick();
+    expect(live?.textContent).toBe("Emails: 1 entry");
+
+    // Clicking Clear announces "Evidence cleared"
+    root.querySelector<HTMLButtonElement>('[data-do="mark"]')?.click();
+    await flushMicrotasks();
+    await tick();
+    expect(live?.textContent).toBe("Evidence cleared");
+  });
+
+  it("re-announces repeated Save and Copy confirmations and omits role=status on .toast", async () => {
+    const { root } = await mountLiveOverlay({
+      saved: {
+        records: {},
+        vars: {},
+        offsets: { "invoices.recipients.send:emails": 0 },
+        current: 0,
+        detail: false,
+      },
+    });
+    const live = root.querySelector<HTMLElement>("[data-live]");
+
+    // First Save click
+    const saveBtn = root.querySelector<HTMLButtonElement>('[data-do="save"]');
+    saveBtn?.focus();
+    saveBtn?.click();
+    await flushMicrotasks();
+    // Synchronously cleared before the timed tick
+    expect(live?.textContent).toBe("");
+    await tick();
+    expect(live?.textContent).toBe("Results saved to results/app-v1.md");
+    expect(root.activeElement?.getAttribute("data-do")).toBe("save");
+
+    // Toast element has no role="status" (only [data-live] has role="status")
+    const listToast = root.querySelector("p.toast");
+    expect(listToast?.textContent).toBe("Results saved to results/app-v1.md");
+    expect(listToast?.getAttribute("role")).toBeNull();
+    expect(root.querySelectorAll('[role="status"]')).toHaveLength(1);
+
+    // Second Save click clears prior text first, then re-announces identical message on next tick
+    root.querySelector<HTMLButtonElement>('[data-do="save"]')?.click();
+    await flushMicrotasks();
+    expect(live?.textContent).toBe("");
+    await tick();
+    expect(live?.textContent).toBe("Results saved to results/app-v1.md");
+
+    // Switch to detail view and click Copy twice
+    root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    await tick();
+    const copyBtn = root.querySelector<HTMLButtonElement>('[data-do="copy"]');
+    copyBtn?.focus();
+    copyBtn?.click();
+    await flushMicrotasks();
+    expect(live?.textContent).toBe("");
+    await tick();
+    expect(live?.textContent).toBe("Results copied as Markdown.");
+    expect(root.activeElement?.getAttribute("data-do")).toBe("copy");
+
+    const detailToast = root.querySelector("p.toast");
+    expect(detailToast?.getAttribute("role")).toBeNull();
+    expect(root.querySelectorAll('[role="status"]')).toHaveLength(1);
+
+    root.querySelector<HTMLButtonElement>('[data-do="copy"]')?.click();
+    await flushMicrotasks();
+    expect(live?.textContent).toBe("");
+    await tick();
+    expect(live?.textContent).toBe("Results copied as Markdown.");
+  });
+});
