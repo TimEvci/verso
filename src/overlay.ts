@@ -706,7 +706,7 @@ export class VersoOverlay extends HTMLElement {
     const noteFocused = noteEl !== null && this.root.activeElement === noteEl;
     const selectionStart = noteFocused ? noteEl.selectionStart : null;
     const selectionEnd = noteFocused ? noteEl.selectionEnd : null;
-    if (noteEl) this.drafts[this.item.id] = noteEl.value;
+    if (noteEl) this.setDraft(this.item.id, noteEl.value);
     if (this.drawer) this.saved.folded = !this.isOpen;
     this.shell();
     this.render();
@@ -760,8 +760,8 @@ export class VersoOverlay extends HTMLElement {
         ? `https://github.com/${manifest.repo}/pull/${item.pr}`
         : "";
     const start = vars.start || item.start;
-    const safeVarsStart = vars.start ? safeNavUrl(vars.start) : null;
     const safeStart = start ? safeNavUrl(start) : null;
+    const templateVars = start ? { ...vars, start } : vars;
     const note = this.saved.drafts?.[item.id] ?? record?.note ?? "";
     const panel = this.root.querySelector("[data-panel]") as HTMLElement;
     const mode: ViewMode = this.help ? "help" : this.saved.detail ? "detail" : "list";
@@ -873,7 +873,7 @@ export class VersoOverlay extends HTMLElement {
             <span class="start-title">${setupReady ? "Start state ready" : "Needs a start state"}</span>
             <span class="start-sub">${escapeHtml(setupSub)}</span>
           </div>
-          ${safeVarsStart ? `<a class="btn ghost" href="${escapeHtml(safeVarsStart)}" data-nav>Open${singleKbd("O")}</a>` : ""}
+          ${safeStart ? `<a class="btn ghost" href="${escapeHtml(safeStart)}" data-nav>Open${singleKbd("O")}</a>` : ""}
           <button class="btn ${setupReady ? "ghost" : "primary"}" data-do="setup:${escapeHtml(item.setup.id)}" ${this.busy ? "disabled" : ""}>
             ${this.busy === item.setup.id ? '<span class="spinner"></span>Creating' : setupReady ? `Recreate${singleKbd("R")}` : `Create${singleKbd("R")}`}
           </button>
@@ -947,9 +947,9 @@ export class VersoOverlay extends HTMLElement {
         <code class="id">${escapeHtml(item.id)}</code>
         ${setupBlock}
         <h3 class="label">Steps</h3>
-        <ol class="steps">${item.steps.map((step) => `<li><span>${fill(step, vars)}</span></li>`).join("")}</ol>
+        <ol class="steps">${item.steps.map((step) => `<li><span>${fill(step, templateVars)}</span></li>`).join("")}</ol>
         <h3 class="label">Expected</h3>
-        <div class="expect">${fill(item.expect, vars)}</div>
+        <div class="expect">${fill(item.expect, templateVars)}</div>
         ${
           item.evidence.length
             ? `<div class="label-row"><h3 class="label">What happened</h3><button class="link" data-do="mark">Clear</button></div><div class="evidence" data-evidence>${this.evidenceHtml()}</div>`

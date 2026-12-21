@@ -1516,7 +1516,7 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     localStorage.clear();
     document.body.innerHTML = "";
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
-    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    createMediaController({ wide: true, coarse: false });
     assignSpy = vi.fn<(url: string | URL) => void>();
     vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
     vi.stubGlobal(
@@ -1680,5 +1680,142 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     expect(root.querySelector(".start-sub")?.textContent).toBe("/cart/42");
     expect(root.querySelector(".start-sub")?.textContent).not.toContain("SecretBrand");
     expect(root.querySelector('.start a[data-nav][href="/cart/42"]')).not.toBeNull();
+  });
+
+  it("resolves static start URLs in steps and expectations instead of rendering <mark>{{start}}</mark>", async () => {
+    manifest.items[1] = {
+      ...manifest.items[1],
+      expect: "Visiting {{start}} shows empty state.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: {},
+        current: 1,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    expect(root?.querySelector(".steps mark")).toBeNull();
+    expect(root?.querySelector(".expect mark")).toBeNull();
+
+    const stepLink = root?.querySelector<HTMLAnchorElement>('.steps a[data-nav][href="/orders?status=refunded"]');
+    expect(stepLink?.textContent).toBe("/orders?status=refunded");
+    const expectLink = root?.querySelector<HTMLAnchorElement>('.expect a[data-nav][href="/orders?status=refunded"]');
+    expect(expectLink?.textContent).toBe("/orders?status=refunded");
+
+    stepLink?.click();
+    expect(assignSpy).toHaveBeenCalledWith("/orders?status=refunded");
+  });
+
+  it("shows the setup card Open button and resolves {{start}} when an item has static start and setup without start output", async () => {
+    manifest.items[0] = {
+      ...manifest.items[0],
+      start: "/orders?status=refunded",
+      steps: ["Open {{start}}.", "Apply {{coupon}}."],
+      expect: "Page {{start}} shows total {{total}}.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    // Before setup runs: setupReady stays false, Open button points to static start, {{start}} resolves
+    expect(root?.querySelector(".start")?.classList.contains("ready")).toBe(false);
+    expect(root?.querySelector(".start-title")?.textContent).toBe("Needs a start state");
+    expect(root?.querySelector(".start-sub")?.textContent).toBe("Create a cart with one item");
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.expect a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+
+    // After setup runs without start output: setupReady becomes true, static start still powers Open and {{start}}
+    runResponse = { code: 0, stdout: "", stderr: "", json: { vars: { coupon: "WELCOME10", total: "9.00" } } };
+    root?.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')?.click();
+    await flush();
+
+    expect(root?.querySelector(".start")?.classList.contains("ready")).toBe(true);
+    expect(root?.querySelector(".start-sub")?.textContent).toBe("coupon: WELCOME10 · total: 9.00");
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.expect a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+  });
+
+  it("overrides static item.start with dynamic vars.start from setup output in steps, expectations, and Open button", async () => {
+    manifest.items[0] = {
+      ...manifest.items[0],
+      start: "/orders?status=refunded",
+      steps: ["Open {{start}}."],
+      expect: "Loaded {{start}}.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+
+    runResponse = { code: 0, stdout: "", stderr: "", json: { start: "/cart/42" } };
+    root?.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')?.click();
+    await flush();
+
+    expect(root?.querySelector('.start a[data-nav][href="/cart/42"]')).not.toBeNull();
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/cart/42"]')).not.toBeNull();
+    expect(root?.querySelector('.expect a[data-nav][href="/cart/42"]')).not.toBeNull();
+  });
+
+  it("does not render Open link or clickable <a> for unsafe static start URLs", async () => {
+    manifest.items[0] = {
+      ...manifest.items[0],
+      start: "//evil.example/phish",
+      steps: ["Open {{start}}."],
+      expect: "Loaded {{start}}.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    expect(root?.querySelector(".start a[data-nav]")).toBeNull();
+    expect(root?.querySelector(".steps a[data-nav]")).toBeNull();
+    expect(root?.querySelector(".expect a[data-nav]")).toBeNull();
+    expect(root?.querySelector(".steps code")?.textContent).toBe("//evil.example/phish");
   });
 });
