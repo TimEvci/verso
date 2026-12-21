@@ -353,8 +353,6 @@ describe("the overlay", () => {
     await vi.waitFor(() => {
       expect(overlay.shadowRoot?.querySelector('button[data-do="help"]')).toBeTruthy();
     });
-    const drawer = overlay.shadowRoot?.querySelector("ui-drawer") as (HTMLElement & { open: boolean }) | null;
-    if (drawer) drawer.open = true;
     return overlay;
   }
 
@@ -575,28 +573,34 @@ describe("the overlay", () => {
 
   it("rebuilds the drawer shell across the 768px breakpoint while preserving state and cleans up listeners", async () => {
     const { el, root, media } = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Linux x86_64" });
-    expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
-    expect(root.querySelector("ui-drawer-handle")).toBeNull();
+    expect(root.querySelector("[data-drawer-content]")?.classList.contains("side")).toBe(true);
+    expect(root.querySelector("[data-handle]")).toBeNull();
 
-    // Select check 1, open detail, type unsaved note draft
+    // Select check 1, open detail, type unsaved note draft with cursor selection
     root.querySelector<HTMLButtonElement>('[data-do="go:1"]')?.click();
     const textarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
     textarea.value = "Draft note before resize";
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea.focus();
+    textarea.setSelectionRange(6, 10);
 
     // Resize below 768px -> switches to bottom sheet without losing detail, selection, or draft
     media.wide.setMatches(false);
-    expect(root.querySelector("ui-drawer-content")?.classList.contains("sheet")).toBe(true);
-    expect(root.querySelector("ui-drawer-handle")).not.toBeNull();
-    expect(root.querySelector("ui-drawer")?.hasAttribute("default-open")).toBe(true);
+    expect(root.querySelector("[data-drawer-content]")?.classList.contains("sheet")).toBe(true);
+    expect(root.querySelector("[data-handle]")).not.toBeNull();
+    expect(root.querySelector("[data-drawer-content]")?.hasAttribute("hidden")).toBe(false);
     expect(root.querySelector(".item-title")?.textContent).toBe("Unarchive releases payouts");
-    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
+    const mobileTextarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    expect(mobileTextarea.value).toBe("Draft note before resize");
+    expect(root.activeElement).toBe(mobileTextarea);
+    expect(mobileTextarea.selectionStart).toBe(6);
+    expect(mobileTextarea.selectionEnd).toBe(10);
 
     // Open Help and resize back above 768px -> preserves Help view and draft
     root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
     expect(root.querySelector(".help")).not.toBeNull();
     media.wide.setMatches(true);
-    expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
+    expect(root.querySelector("[data-drawer-content]")?.classList.contains("side")).toBe(true);
     expect(root.querySelector(".help")).not.toBeNull();
 
     // Leave Help -> draft note is still preserved
@@ -609,6 +613,88 @@ describe("the overlay", () => {
     el.remove();
     expect(media.wide.listeners.size).toBe(0);
     expect(media.coarse.listeners.size).toBe(0);
+  });
+
+  it("renders a non-modal desktop side panel with ARIA wiring and no outside-click dismissal", async () => {
+    const { root } = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Linux x86_64" });
+    const content = root.querySelector<HTMLElement>("[data-drawer-content]")!;
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
+
+    expect(content.classList.contains("side")).toBe(true);
+    expect(content.getAttribute("role")).toBe("dialog");
+    expect(content.getAttribute("aria-modal")).toBe("false");
+    expect(content.hasAttribute("hidden")).toBe(false);
+    expect(root.querySelector("[data-backdrop]")).toBeNull();
+    expect(launcher.hasAttribute("data-open")).toBe(true);
+
+    const titleId = content.getAttribute("aria-labelledby")!;
+    const descId = content.getAttribute("aria-describedby")!;
+    expect(root.getElementById(titleId)?.textContent).toBeTruthy();
+    expect(root.getElementById(descId)?.textContent).toContain("checked");
+
+    // Clicking outside the panel on the host document does not close it
+    document.body.click();
+    expect(content.hasAttribute("hidden")).toBe(false);
+    expect(launcher.hasAttribute("data-open")).toBe(true);
+
+    // Close button folds the panel and restores the launcher
+    root.querySelector<HTMLButtonElement>('[data-do="close"]')!.click();
+    expect(content.hasAttribute("hidden")).toBe(true);
+    expect(launcher.hasAttribute("data-open")).toBe(false);
+  });
+
+  it("supports mobile bottom sheet 55%/94% snaps, conditional backdrop, click/keyboard toggle, and pointer drag", async () => {
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
+    const { root } = await mountResponsiveOverlay({ wide: false, coarse: true, platform: "iPhone" });
+    const content = root.querySelector<HTMLElement>("[data-drawer-content]")!;
+    const backdrop = root.querySelector<HTMLElement>("[data-backdrop]")!;
+    const handle = root.querySelector<HTMLElement>("[data-handle]")!;
+    const handleBtn = root.querySelector<HTMLButtonElement>("[data-handle-btn]")!;
+
+    // Opens at 55% snap without backdrop
+    expect(content.classList.contains("sheet")).toBe(true);
+    expect(content.dataset.snap).toBe("0.55");
+    expect(content.style.getPropertyValue("--sheet-height")).toBe("55dvh");
+    expect(content.getAttribute("aria-modal")).toBe("false");
+    expect(backdrop.hasAttribute("hidden")).toBe(true);
+
+    // Clicking the handle toggles to 94% with backdrop
+    handleBtn.click();
+    expect(content.dataset.snap).toBe("0.94");
+    expect(content.style.getPropertyValue("--sheet-height")).toBe("94dvh");
+    expect(content.getAttribute("aria-modal")).toBe("true");
+    expect(backdrop.hasAttribute("hidden")).toBe(false);
+
+    // Keyboard activation on the handle toggles back to 55% without backdrop
+    handleBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(content.dataset.snap).toBe("0.55");
+    expect(content.getAttribute("aria-modal")).toBe("false");
+    expect(backdrop.hasAttribute("hidden")).toBe(true);
+
+    // Dragging upward past midpoint expands to 94% with backdrop
+    handle.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, clientY: 360, bubbles: true }));
+    handle.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, clientY: 120, bubbles: true }));
+    expect(content.hasAttribute("data-dragging")).toBe(true);
+    expect(backdrop.hasAttribute("hidden")).toBe(false);
+    handle.dispatchEvent(new PointerEvent("pointerup", { pointerId: 1, clientY: 120, bubbles: true }));
+    expect(content.hasAttribute("data-dragging")).toBe(false);
+    expect(content.dataset.snap).toBe("0.94");
+    expect(backdrop.hasAttribute("hidden")).toBe(false);
+
+    // Dragging downward to mid returns to 55% without backdrop
+    handle.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 2, clientY: 60, bubbles: true }));
+    handle.dispatchEvent(new PointerEvent("pointermove", { pointerId: 2, clientY: 360, bubbles: true }));
+    handle.dispatchEvent(new PointerEvent("pointerup", { pointerId: 2, clientY: 360, bubbles: true }));
+    expect(content.dataset.snap).toBe("0.55");
+    expect(backdrop.hasAttribute("hidden")).toBe(true);
+
+    // Dragging downward below dismiss threshold closes the sheet
+    handle.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 3, clientY: 360, bubbles: true }));
+    handle.dispatchEvent(new PointerEvent("pointermove", { pointerId: 3, clientY: 650, bubbles: true }));
+    handle.dispatchEvent(new PointerEvent("pointerup", { pointerId: 3, clientY: 650, bubbles: true }));
+    expect(content.hasAttribute("hidden")).toBe(true);
+    expect(backdrop.hasAttribute("hidden")).toBe(true);
+    expect(root.querySelector("[data-launcher]")?.hasAttribute("data-open")).toBe(false);
   });
   it("derives .launcher accessible name from visible text with .sr context and hidden keycaps", async () => {
     const { root } = await mountA11yOverlay();
@@ -943,12 +1029,15 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
 
   it("focuses the panel when opened via launcher click so shortcuts work immediately", async () => {
     const { root } = await mountOverlay({ folded: true, current: 0 });
-    const drawer = root.querySelector("ui-drawer") as HTMLElement & { open: boolean };
+    const content = root.querySelector<HTMLElement>("[data-drawer-content]")!;
     const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]")!;
 
+    expect(content.hasAttribute("hidden")).toBe(true);
+    expect(launcher.hasAttribute("data-open")).toBe(false);
     launcher.focus();
     launcher.click();
-    expect(drawer.open).toBe(true);
+    expect(content.hasAttribute("hidden")).toBe(false);
+    expect(launcher.hasAttribute("data-open")).toBe(true);
     await nextFrame();
 
     expect(root.activeElement?.getAttribute("data-row")).toBe("0");

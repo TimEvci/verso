@@ -7,13 +7,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      '@ui-sdk/core':
-        specifier: ^0.1.0-beta.25
-        version: 0.1.0-beta.25
-      '@ui-sdk/web':
-        specifier: ^0.1.0-beta.25
-        version: 0.1.0-beta.25(@ui-sdk/core@0.1.0-beta.25)
     devDependencies:
       '@biomejs/biome':
         specifier: ^2.6.11
@@ -511,14 +504,6 @@ packages:
     engines: {node: '>=16.20.0'}
     cpu: [x64]
     os: [win32]
-
-  '@ui-sdk/core@0.1.0-beta.25':
-    resolution: {integrity: sha512-hKF2mFYdD+nzW8j6M38wXeLPWz/EP1D3DsoXN0XEjnRxTXNgTJvoAiL+MOl7xoqMPqMGQAeKx2shNeRB0xh7yg==}
-
-  '@ui-sdk/web@0.1.0-beta.25':
-    resolution: {integrity: sha512-Nb2uax3QkYkQjvpL48hMmSv/7BV1HYeYFnUcvjSwuKAnvm2ZVbkp+Qsfu7y03f127N+vg/RD5HjufzkUJDLSDw==}
-    peerDependencies:
-      '@ui-sdk/core': ^0.1.0-beta.25
 
   '@vitest/mocker@5.1.2':
     resolution: {integrity: sha512-UGc97wUIy0Ji2+9GxzHEJiOhiwkaukgE7VYcUNnjpX3sWnwQ8XogmNXX4WyOukxYgKb8Nh2XFa7KId0ZjpmVhQ==}
@@ -1097,12 +1082,6 @@ snapshots:
 
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
-
-  '@ui-sdk/core@0.1.0-beta.25': {}
-
-  '@ui-sdk/web@0.1.0-beta.25(@ui-sdk/core@0.1.0-beta.25)':
-    dependencies:
-      '@ui-sdk/core': 0.1.0-beta.25
 
   '@vitest/mocker@5.1.2(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))':
     dependencies:

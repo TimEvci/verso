@@ -92,16 +92,16 @@ describe("the overlay styles", () => {
     expect(coarse).toMatch(/\.icon\s*\{[^}]*width:\s*var\(--target-min\)/);
     expect(coarse).toMatch(/\.note textarea\s*\{[^}]*min-height:\s*var\(--target-min\)/);
 
-    for (const selector of [".back", ".pr", ".link", "ui-drawer-handle button"]) {
+    for (const selector of [".back", ".pr", ".link", ".drawer-handle button"]) {
       const body = rule(selector);
       expect(body, `${selector} should set min-height`).toMatch(/min-height:\s*var\(--target-min\)/);
       expect(body, `${selector} should set min-width`).toMatch(/min-width:\s*var\(--target-min\)/);
     }
 
-    expect(rule("ui-drawer-handle button")).not.toMatch(/(?:^|[\s;])height:\s*20px/);
+    expect(rule(".drawer-handle button")).not.toMatch(/(?:^|[\s;])height:\s*20px/);
     expect(rule(".back")).not.toMatch(/(?:^|[\s;])height:\s*22px/);
 
-    const handlePill = rule("ui-drawer-handle button::after");
+    const handlePill = rule(".drawer-handle button::after");
     expect(handlePill).toMatch(/height:\s*4px/);
     expect(handlePill).toMatch(/top:\s*50%/);
     expect(handlePill).toMatch(/transform:\s*translateY\(-50%\)/);
@@ -151,7 +151,7 @@ describe("the overlay styles", () => {
     expect(rule(".back")).toMatch(/border: 1px solid var\(--control-edge\)/);
     expect(rule(".launcher")).toMatch(/border: 1px solid var\(--control-edge\)/);
     expect(rule(".note textarea")).toMatch(/border: 1px solid var\(--control-edge\)/);
-    expect(rule("ui-drawer-handle button::after")).toMatch(/background: var\(--control-edge\)/);
+    expect(rule(".drawer-handle button::after")).toMatch(/background: var\(--control-edge\)/);
   });
 
   it("keeps keyboard focus visible without bare outline: none on detail or textarea", () => {
@@ -171,5 +171,10 @@ describe("the overlay styles", () => {
     expect(highContrast).toMatch(/--control-strong:\s*var\(--text\)/);
     expect(highContrast).toMatch(/outline-width:\s*3px/);
     expect(highContrast).toMatch(/outline-color:\s*var\(--text\)/);
+  });
+
+  it("disables mobile sheet snap transitions under prefers-reduced-motion: reduce", () => {
+    const reduced = overlayCss.match(/@media \(prefers-reduced-motion: reduce\) \{([^\n]+)\}/)?.[1] ?? "";
+    expect(reduced).toMatch(/\.drawer-content\.sheet[^}]*transition:\s*none/);
   });
 });
