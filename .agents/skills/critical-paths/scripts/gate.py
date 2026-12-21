@@ -8,7 +8,14 @@ import paths
 
 
 def changed(base, head):
-    r = subprocess.run(["git", "diff", "--name-only", f"{base}...{head}"], capture_output=True, text=True)
+    for name, ref in (("base", base), ("head", head)):
+        if not ref or ref.startswith("-"):
+            raise SystemExit(f"invalid {name} ref: {ref!r}")
+    r = subprocess.run(
+        ["git", "diff", "--name-only", "--end-of-options", f"{base}...{head}", "--"],
+        capture_output=True,
+        text=True,
+    )
     if r.returncode != 0:
         raise SystemExit(f"git diff {base}...{head} failed: {r.stderr.strip()}")
     return [line for line in r.stdout.splitlines() if line]

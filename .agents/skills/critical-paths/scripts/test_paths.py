@@ -103,6 +103,35 @@ class Gate(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("every change counts as critical", out)
 
+    def test_leading_dash_base_ref_fails_closed_via_cli(self):
+        (self.repo / "src/billing").mkdir(parents=True)
+        (self.repo / "src/billing/charge.ts").write_text("x")
+        self.commit()
+        marker = self.repo / "marker"
+        r = subprocess.run(
+            [sys.executable, str(Path(gate.__file__)), "--", f"--output={marker}", "HEAD"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("invalid base ref", r.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.repo / "marker...HEAD").exists())
+
+    def test_changed_rejects_leading_dash_and_empty_refs(self):
+        marker = self.repo / "marker"
+        for base, head in (
+            (f"--output={marker}", "HEAD"),
+            (self.base, f"--output={marker}"),
+            ("", "HEAD"),
+            (self.base, ""),
+        ):
+            with self.assertRaises(SystemExit):
+                gate.changed(base, head)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.repo / "marker...HEAD").exists())
+
 
 class Scan(unittest.TestCase):
     def test_finds_money_schema_deploy_and_skips_tests(self):
