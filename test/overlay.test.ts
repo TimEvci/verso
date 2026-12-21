@@ -1516,7 +1516,11 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     localStorage.clear();
     document.body.innerHTML = "";
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
-    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
     assignSpy = vi.fn<(url: string | URL) => void>();
     vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
     vi.stubGlobal(
