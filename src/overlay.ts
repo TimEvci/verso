@@ -23,6 +23,7 @@ import {
 import { overlayCss } from "./styles";
 
 export const ALLOWED_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+export const MAX_EVIDENCE_ENTRIES = 200;
 
 export function hostAllowed(hostname: string): boolean {
   return ALLOWED_HOSTS.includes(hostname) || hostname.endsWith(".local");
@@ -72,6 +73,19 @@ interface Saved {
 interface EvidenceEntry {
   text: string;
   groups: { [key: string]: string };
+}
+
+type EvidenceDelta = { kind: "append"; entries: EvidenceEntry[] } | { kind: "reset" };
+
+function formatEvidenceEntry(entry: EvidenceEntry): string {
+  const values = Object.values(entry.groups);
+  return values.length ? values.join("  ") : entry.text;
+}
+
+function createEvidenceListItem(entry: EvidenceEntry): HTMLLIElement {
+  const li = document.createElement("li");
+  li.textContent = formatEvidenceEntry(entry);
+  return li;
 }
 
 type FocusTarget =
@@ -495,7 +509,7 @@ export class VersoOverlay extends HTMLElement {
     const gen = this.evidenceGen;
     if (this.refreshingGen === gen) return;
     this.refreshingGen = gen;
-    let changed = false;
+    let deltas: Map<string, EvidenceDelta> | undefined;
     try {
       for (const source of this.item.evidence) {
         const savedOffset = this.saved.offsets[this.offsetKey(source)];
@@ -519,16 +533,28 @@ export class VersoOverlay extends HTMLElement {
         this.cursors[source] = nextOffset;
         const previous = this.evidence[source] ?? [];
         if (reset || nextOffset < cursor) {
-          if (!entriesEqual(previous, entries)) {
-            this.evidence[source] = entries;
-            changed = true;
+          const capped = entries.length > MAX_EVIDENCE_ENTRIES ? entries.slice(-MAX_EVIDENCE_ENTRIES) : entries;
+          if (!entriesEqual(previous, capped)) {
+            this.evidence[source] = capped;
+            deltas ??= new Map();
+            deltas.set(source, { kind: "reset" });
           }
         } else if (entries.length > 0) {
-          this.evidence[source] = [...previous, ...entries];
-          changed = true;
+          const incoming = entries.length > MAX_EVIDENCE_ENTRIES ? entries.slice(-MAX_EVIDENCE_ENTRIES) : entries;
+          let list = this.evidence[source];
+          if (!list) {
+            list = [];
+            this.evidence[source] = list;
+          }
+          list.push(...incoming);
+          if (list.length > MAX_EVIDENCE_ENTRIES) {
+            list.splice(0, list.length - MAX_EVIDENCE_ENTRIES);
+          }
+          deltas ??= new Map();
+          deltas.set(source, { kind: "append", entries: incoming });
         }
       }
-      if (changed && gen === this.evidenceGen) this.renderEvidence();
+      if (deltas && gen === this.evidenceGen) this.renderEvidence(deltas);
     } finally {
       if (this.refreshingGen === gen) this.refreshingGen = -1;
     }
@@ -662,9 +688,43 @@ export class VersoOverlay extends HTMLElement {
     }
   }
 
-  private renderEvidence() {
+  private renderEvidence(deltas?: Map<string, EvidenceDelta>) {
     const panel = this.root.querySelector("[data-evidence]");
-    if (panel) panel.innerHTML = this.evidenceHtml();
+    if (!panel) return;
+    const updates: Array<[string, EvidenceDelta]> = deltas
+      ? Array.from(deltas.entries())
+      : this.item.evidence.map((source) => [source, { kind: "reset" }]);
+    for (const [source, delta] of updates) {
+      const container = panel.querySelector<HTMLElement>(`.source[data-source="${escapeAttr(source)}"]`);
+      const ul = container?.querySelector("ul");
+      const countEl = container?.querySelector(".count");
+      if (!container || !ul || !countEl) {
+        panel.innerHTML = this.evidenceHtml();
+        return;
+      }
+      const entries = this.evidence[source] ?? [];
+      countEl.textContent = String(entries.length);
+      countEl.classList.toggle("has", entries.length > 0);
+      if (delta.kind === "append") {
+        ul.querySelector(".waiting")?.remove();
+        const fragment = document.createDocumentFragment();
+        for (const entry of delta.entries) {
+          fragment.append(createEvidenceListItem(entry));
+        }
+        ul.append(fragment);
+        while (ul.children.length > MAX_EVIDENCE_ENTRIES) {
+          ul.firstElementChild?.remove();
+        }
+      } else if (entries.length === 0) {
+        ul.innerHTML = '<li class="waiting"><span class="pulse"></span>Waiting for the app</li>';
+      } else {
+        const fragment = document.createDocumentFragment();
+        for (const entry of entries) {
+          fragment.append(createEvidenceListItem(entry));
+        }
+        ul.replaceChildren(fragment);
+      }
+    }
   }
 
   private evidenceHtml(): string {
@@ -674,14 +734,9 @@ export class VersoOverlay extends HTMLElement {
         const entries = this.evidence[source] ?? [];
         const label = manifest.evidence[source]?.label ?? source;
         const rows = entries.length
-          ? entries
-              .map((entry) => {
-                const values = Object.values(entry.groups);
-                return `<li>${escapeHtml(values.length ? values.join("  ") : entry.text)}</li>`;
-              })
-              .join("")
+          ? entries.map((entry) => `<li>${escapeHtml(formatEvidenceEntry(entry))}</li>`).join("")
           : `<li class="waiting"><span class="pulse"></span>Waiting for the app</li>`;
-        return `<div class="source"><div class="source-head"><span>${escapeHtml(label)}</span><span class="count${entries.length ? " has" : ""}">${entries.length}</span></div><ul>${rows}</ul></div>`;
+        return `<div class="source" data-source="${escapeHtml(source)}"><div class="source-head"><span>${escapeHtml(label)}</span><span class="count${entries.length ? " has" : ""}">${entries.length}</span></div><ul>${rows}</ul></div>`;
       })
       .join("");
   }

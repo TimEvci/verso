@@ -12,6 +12,7 @@ import {
   fill,
   hostAllowed,
   loadPrefs,
+  MAX_EVIDENCE_ENTRIES,
   mount,
   PREFS_KEY,
   ringGradient,
@@ -1447,6 +1448,240 @@ describe("incremental evidence polling", () => {
       server.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  function makeEntries(start: number, count: number, prefix = "entry") {
+    return Array.from({ length: count }, (_, idx) => {
+      const n = start + idx;
+      return { text: `Sending Email to: ${prefix}-${n}`, groups: { to: `${prefix}-${n}` } };
+    });
+  }
+
+  it("caps evidence history at MAX_EVIDENCE_ENTRIES and preserves surviving <li> nodes on append", async () => {
+    let poll = 0;
+    let offset = 10;
+    const batches = [makeEntries(0, 120), makeEntries(120, 80), makeEntries(200, 30)];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        const entries = batches[poll++] ?? [];
+        offset += entries.length * 10;
+        return jsonResponse({ offset, entries, reset: false });
+      }),
+    );
+
+    const el = await mountOverlay("http://127.0.0.1:4870");
+    const sourceEl = el.shadowRoot?.querySelector<HTMLElement>('.source[data-source="emails"]');
+    expect(sourceEl).not.toBeNull();
+    const initialNodes = Array.from(sourceEl?.querySelectorAll("li") ?? []);
+    expect(initialNodes.length).toBe(120);
+    expect(sourceEl?.querySelector(".count")?.textContent).toBe("120");
+    expect(sourceEl?.querySelector(".count")?.classList.contains("has")).toBe(true);
+
+    // Second poll brings total to exactly MAX_EVIDENCE_ENTRIES (200); all 120 existing nodes are preserved
+    await el.refreshEvidence();
+    const atCapNodes = Array.from(sourceEl?.querySelectorAll("li") ?? []);
+    expect(atCapNodes.length).toBe(MAX_EVIDENCE_ENTRIES);
+    expect(atCapNodes[0]).toBe(initialNodes[0]);
+    expect(atCapNodes[119]).toBe(initialNodes[119]);
+    expect(sourceEl?.querySelector(".count")?.textContent).toBe(String(MAX_EVIDENCE_ENTRIES));
+
+    // Third poll adds 30 entries -> oldest 30 evicted, surviving 170 <li> nodes preserved in place
+    await el.refreshEvidence();
+    const trimmedNodes = Array.from(sourceEl?.querySelectorAll("li") ?? []);
+    expect(trimmedNodes.length).toBe(MAX_EVIDENCE_ENTRIES);
+    expect(trimmedNodes[0]).toBe(atCapNodes[30]);
+    expect(trimmedNodes[169]).toBe(atCapNodes[199]);
+    expect(trimmedNodes[0]?.textContent).toBe("entry-30");
+    expect(trimmedNodes[MAX_EVIDENCE_ENTRIES - 1]?.textContent).toBe("entry-229");
+    expect(sourceEl?.querySelector(".count")?.textContent).toBe(String(MAX_EVIDENCE_ENTRIES));
+  });
+
+  it("caps an oversized single append batch to the newest MAX_EVIDENCE_ENTRIES entries", async () => {
+    let poll = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        poll++;
+        if (poll === 1) {
+          return jsonResponse({ offset: 50, entries: makeEntries(0, 5), reset: false });
+        }
+        return jsonResponse({ offset: 5000, entries: makeEntries(5, MAX_EVIDENCE_ENTRIES + 50), reset: false });
+      }),
+    );
+
+    const el = await mountOverlay("http://127.0.0.1:4870");
+    expect(evidenceItems(el).length).toBe(5);
+
+    await el.refreshEvidence();
+    const items = evidenceItems(el);
+    expect(items.length).toBe(MAX_EVIDENCE_ENTRIES);
+    expect(items[0]).toBe("entry-55");
+    expect(items.at(-1)).toBe(`entry-${MAX_EVIDENCE_ENTRIES + 54}`);
+    expect(el.shadowRoot?.querySelector(".count")?.textContent).toBe(String(MAX_EVIDENCE_ENTRIES));
+  });
+
+  it("isolates incremental updates across multiple evidence sources", async () => {
+    const multiSourceManifest = {
+      ...manifestFixture,
+      evidence: {
+        emails: { file: "app.log", match: "Sending Email to: (?<to>\\S+)", label: "Emails" },
+        webhooks: { file: "hooks.log", match: "Webhook: (?<event>\\S+)", label: "Webhooks" },
+      },
+      items: [
+        {
+          ...manifestFixture.items[0],
+          evidence: ["emails", "webhooks"],
+        },
+        manifestFixture.items[1],
+      ],
+    };
+
+    let emailPoll = 0;
+    let hookPoll = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (url.includes("/evidence/emails")) {
+          emailPoll++;
+          if (emailPoll === 1) {
+            return jsonResponse({ offset: 20, entries: makeEntries(0, 1, "email"), reset: false });
+          }
+          if (emailPoll === 2) {
+            return jsonResponse({ offset: 40, entries: makeEntries(1, 1, "email"), reset: false });
+          }
+          return jsonResponse({ offset: 15, entries: makeEntries(99, 1, "email-reset"), reset: true });
+        }
+        hookPoll++;
+        if (hookPoll === 1) {
+          return jsonResponse({
+            offset: 30,
+            entries: [{ text: "Webhook: invoice.paid", groups: { event: "invoice.paid" } }],
+            reset: false,
+          });
+        }
+        return jsonResponse({ offset: 30, entries: [], reset: false });
+      }),
+    );
+
+    setAppUrl();
+    localStorage.setItem(
+      "verso:app-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: {
+          "invoices.recipients.send:emails": 10,
+          "invoices.recipients.send:webhooks": 10,
+        },
+        current: 0,
+        detail: true,
+      }),
+    );
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      connectedCallback: () => Promise<void>;
+      disconnectedCallback: () => void;
+      refreshEvidence: () => Promise<void>;
+    };
+    el.setAttribute("server", "http://127.0.0.1:4870");
+    mounted.push(el);
+    await el.connectedCallback();
+
+    const emailsSource = el.shadowRoot?.querySelector<HTMLElement>('.source[data-source="emails"]');
+    const hooksSource = el.shadowRoot?.querySelector<HTMLElement>('.source[data-source="webhooks"]');
+    const initialEmailLi = emailsSource?.querySelector("li");
+    const initialHookLi = hooksSource?.querySelector("li");
+    expect(initialEmailLi?.textContent).toBe("email-0");
+    expect(initialHookLi?.textContent).toBe("invoice.paid");
+
+    // Append to emails only -> webhooks <li> untouched, existing email <li> preserved
+    await el.refreshEvidence();
+    const emailLisAfterAppend = Array.from(emailsSource?.querySelectorAll("li") ?? []);
+    expect(emailLisAfterAppend.map((li) => li.textContent)).toEqual(["email-0", "email-1"]);
+    expect(emailLisAfterAppend[0]).toBe(initialEmailLi);
+    expect(hooksSource?.querySelector("li")).toBe(initialHookLi);
+    expect(emailsSource?.querySelector(".count")?.textContent).toBe("2");
+    expect(hooksSource?.querySelector(".count")?.textContent).toBe("1");
+
+    // Reset emails only -> webhooks <li> still untouched
+    await el.refreshEvidence();
+    expect(Array.from(emailsSource?.querySelectorAll("li") ?? []).map((li) => li.textContent)).toEqual([
+      "email-reset-99",
+    ]);
+    expect(hooksSource?.querySelector("li")).toBe(initialHookLi);
+    expect(emailsSource?.querySelector(".count")?.textContent).toBe("1");
+  });
+
+  it("caps reset payloads to MAX_EVIDENCE_ENTRIES and skips DOM writes when capped entries are unchanged", async () => {
+    let poll = 0;
+    const oversizedReset = makeEntries(0, MAX_EVIDENCE_ENTRIES + 40, "reset");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        poll++;
+        if (poll === 1) {
+          return jsonResponse({ offset: 500, entries: makeEntries(0, 2, "init"), reset: false });
+        }
+        return jsonResponse({ offset: 100, entries: oversizedReset, reset: true });
+      }),
+    );
+
+    const el = await mountOverlay("http://127.0.0.1:4870");
+    expect(evidenceItems(el)).toEqual(["init-0", "init-1"]);
+
+    // Oversized reset caps to the newest MAX_EVIDENCE_ENTRIES entries
+    await el.refreshEvidence();
+    const itemsAfterReset = evidenceItems(el);
+    expect(itemsAfterReset.length).toBe(MAX_EVIDENCE_ENTRIES);
+    expect(itemsAfterReset[0]).toBe("reset-40");
+    expect(itemsAfterReset.at(-1)).toBe(`reset-${MAX_EVIDENCE_ENTRIES + 39}`);
+
+    // Repeated reset with identical capped entries skips DOM writes
+    const firstLi = el.shadowRoot?.querySelector("[data-evidence] li");
+    await el.refreshEvidence();
+    expect(el.shadowRoot?.querySelector("[data-evidence] li")).toBe(firstLi);
+  });
+
+  it("updates capped evidence while [data-evidence] is absent in help view and renders it when returning to detail view", async () => {
+    let poll = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        poll++;
+        if (poll === 1) {
+          return jsonResponse({ offset: 100, entries: makeEntries(0, 10, "bg"), reset: false });
+        }
+        return jsonResponse({ offset: 5000, entries: makeEntries(10, MAX_EVIDENCE_ENTRIES + 20, "bg"), reset: false });
+      }),
+    );
+
+    const el = await mountOverlay("http://127.0.0.1:4870");
+    expect(evidenceItems(el).length).toBe(10);
+
+    // Switch to help view -> [data-evidence] is absent
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    expect(el.shadowRoot?.querySelector("[data-evidence]")).toBeNull();
+
+    // Poll while [data-evidence] is absent -> updates & caps in-memory evidence without throwing
+    await el.refreshEvidence();
+    expect(el.shadowRoot?.querySelector("[data-evidence]")).toBeNull();
+
+    // Close help view -> renders capped entries from memory
+    el.shadowRoot?.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    const items = evidenceItems(el);
+    expect(items.length).toBe(MAX_EVIDENCE_ENTRIES);
+    expect(items[0]).toBe("bg-30");
+    expect(items.at(-1)).toBe(`bg-${MAX_EVIDENCE_ENTRIES + 29}`);
   });
 });
 
