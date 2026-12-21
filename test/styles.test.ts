@@ -172,4 +172,48 @@ describe("the overlay styles", () => {
     expect(highContrast).toMatch(/outline-width:\s*3px/);
     expect(highContrast).toMatch(/outline-color:\s*var\(--text\)/);
   });
+
+  it("uses rem typography and unitless line-heights so overlay text scales with browser font preferences", () => {
+    expect(rule(":host")).toMatch(/font:\s*0\.8125rem\/1\.5\s/);
+    expect(overlayCss).not.toMatch(/font-size:\s*[\d.]+px/);
+    expect(overlayCss).not.toMatch(/font:\s*(?:[a-z]+\s+|\d+\s+)*[\d.]+px/);
+    expect(overlayCss).not.toMatch(/line-height:\s*[\d.]+px/);
+    expect(overlayCss).not.toMatch(/font:\s*[^;]*\/[\d.]+px/);
+
+    expect(rule(".title")).toMatch(/line-height:\s*1\.[3-5]/);
+    expect(rule(".sub")).toMatch(/line-height:\s*1\.[3-5]/);
+    expect(rule(".count")).toMatch(/font:\s*600\s+0\.6875rem\/1\.[3-5]/);
+  });
+
+  it("uses fluid min-height controls, wrapping layouts, and rem-scaled drawer dimensions for 200% text resize", () => {
+    for (const selector of ["kbd", ".icon", ".btn", ".vote"]) {
+      const body = rule(selector);
+      expect(body, `${selector} should use min-height`).toMatch(/min-height:/);
+      expect(body, `${selector} should not hardcode px height`).not.toMatch(/(?:^|[\s;])height:\s*[\d.]+px/);
+    }
+
+    for (const selector of [".title", ".row-title", ".row-note", ".start-sub"]) {
+      const body = rule(selector);
+      expect(body, `${selector} should allow wrapping with overflow-wrap: anywhere`).toMatch(
+        /overflow-wrap:\s*anywhere/,
+      );
+      expect(body, `${selector} should not clip single-line text with white-space: nowrap`).not.toMatch(
+        /white-space:\s*nowrap/,
+      );
+      expect(body, `${selector} should not hide overflow`).not.toMatch(/overflow:\s*hidden/);
+    }
+
+    expect(rule(".btn")).not.toMatch(/white-space:\s*nowrap/);
+    for (const selector of [".btn", ".start", ".foot", ".finished", ".meta", ".help li"]) {
+      expect(rule(selector), `${selector} should enable flex-wrap`).toMatch(/flex-wrap:\s*wrap/);
+    }
+    expect(rule(".votes")).toMatch(/repeat\(auto-fit,\s*minmax\(/);
+
+    const sideDrawer = rule('[data-slot="drawer-content"].side');
+    expect(sideDrawer).toMatch(/width:\s*min\(28rem,\s*calc\(100vw - 2rem\)\)/);
+    expect(sideDrawer).toMatch(/max-height:\s*min\(40rem,\s*calc\(100vh - 2rem\),\s*85vh\)/);
+
+    expect(rule(".steps li")).toMatch(/grid-template-columns:\s*[\d.]+(?:rem|em)\s+1fr/);
+    expect(rule(".note textarea")).toMatch(/max-height:\s*[\d.]+(?:rem|em)/);
+  });
 });
