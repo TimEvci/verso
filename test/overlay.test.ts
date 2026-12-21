@@ -680,6 +680,61 @@ describe("the overlay", () => {
     }
   });
 
+  it("keeps a persistent visible label, fail instruction, and non-empty placeholder on the note field across vote states", async () => {
+    const assertNoteField = (panel: HTMLElement) => {
+      const label = panel.querySelector<HTMLLabelElement>("label.note");
+      expect(label).not.toBeNull();
+      expect(label?.querySelector(".sr")).toBeNull();
+
+      const labelRow = label?.querySelector<HTMLElement>(".note-label");
+      expect(labelRow).not.toBeNull();
+      if (!label || !labelRow) throw new Error("Expected label.note and .note-label");
+
+      expect(visibleText(labelRow)).toBe("Note Required to fail");
+      expect(accessibleName(labelRow)).toBe("Note Required to fail");
+
+      const textarea = label.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+      expect(textarea).not.toBeNull();
+      if (!textarea) throw new Error("Expected textarea[data-note]");
+
+      expect(textarea.closest("label")).toBe(label);
+      expect(textarea.placeholder.trim().length).toBeGreaterThan(0);
+      return textarea;
+    };
+
+    // Unvoted state and empty-fail validation state
+    const { panel } = await mountA11yOverlay({ records: {}, vars: {}, offsets: {}, current: 0, detail: true });
+    let textarea = assertNoteField(panel);
+    const initialPlaceholder = textarea.placeholder;
+
+    panel.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
+    textarea = assertNoteField(panel);
+    expect(textarea.value).toBe("");
+    expect(textarea.placeholder).toBe(initialPlaceholder);
+    expect(panel.querySelector(".error")?.textContent).toContain("Say what is wrong");
+
+    // Draft state
+    textarea.value = "Card declined on retry";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea = assertNoteField(panel);
+    expect(textarea.placeholder).toBe(initialPlaceholder);
+
+    // Failed state (return to item 0 after voting fail advances to item 1)
+    panel.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
+    panel.querySelector<HTMLButtonElement>('[data-do="back"]')?.click();
+    panel.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    textarea = assertNoteField(panel);
+    expect(textarea.value).toBe("Card declined on retry");
+    expect(textarea.placeholder).toBe(initialPlaceholder);
+
+    // Cleared-fail state: clearing the failed note leaves textarea empty while keeping label + placeholder
+    textarea.value = "";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea = assertNoteField(panel);
+    expect(textarea.value).toBe("");
+    expect(textarea.placeholder).toBe(initialPlaceholder);
+  });
+
   it("keeps non-button shortcut <kbd> elements readable to assistive technology", async () => {
     const { panel } = await mountA11yOverlay();
     const footerHintKbds = [...panel.querySelectorAll(".list-foot > span:first-child kbd")];
@@ -1516,7 +1571,11 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     localStorage.clear();
     document.body.innerHTML = "";
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
-    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
     assignSpy = vi.fn<(url: string | URL) => void>();
     vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
     vi.stubGlobal(

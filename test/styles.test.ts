@@ -172,4 +172,21 @@ describe("the overlay styles", () => {
     expect(highContrast).toMatch(/outline-width:\s*3px/);
     expect(highContrast).toMatch(/outline-color:\s*var\(--text\)/);
   });
+
+  it("styles the visible note label row with verified contrast tokens while preserving .sr and textarea rules", () => {
+    expect(rule(".note")).toMatch(/display:\s*grid/);
+    expect(rule(".note")).toMatch(/gap:\s*4px/);
+
+    const noteLabel = rule(".note-label");
+    expect(noteLabel).toMatch(/display:\s*flex/);
+    expect(noteLabel).toMatch(/justify-content:\s*space-between/);
+    expect(noteLabel).toMatch(/font-size:\s*11\.5px/);
+    expect(noteLabel).toMatch(/color:\s*var\(--text-2\)/);
+
+    expect(rule(".note-hint")).toMatch(/color:\s*var\(--text-3\)/);
+
+    expect(rule(".sr")).toMatch(/clip:\s*rect\(0 0 0 0\)/);
+    expect(rule(".note textarea")).toMatch(/border:\s*1px solid var\(--control-edge\)/);
+    expect(rule(".note textarea:focus")).toMatch(/border-color:\s*var\(--control-strong\)/);
+  });
 });
