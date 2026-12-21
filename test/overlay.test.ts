@@ -9,6 +9,7 @@ import { stringify } from "yaml";
 import { type Manifest, parseManifest } from "../src/manifest";
 import {
   ago,
+  DRAFT_PERSIST_MS,
   fill,
   hostAllowed,
   loadPrefs,
@@ -1516,7 +1517,7 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     localStorage.clear();
     document.body.innerHTML = "";
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
-    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    createMediaController({ wide: true, coarse: false });
     assignSpy = vi.fn<(url: string | URL) => void>();
     vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
     vi.stubGlobal(
@@ -1541,6 +1542,7 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     document.body.innerHTML = "";
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -1602,6 +1604,7 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     const textarea = firstRoot.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
     textarea.value = "Coupon applied twice";
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
 
     const savedAfterInput = JSON.parse(localStorage.getItem("verso:example-v1")!);
     expect(savedAfterInput.drafts["checkout.coupon.applied"]).toBe("Coupon applied twice");
@@ -1621,6 +1624,7 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
 
     restored.value = "";
     restored.dispatchEvent(new Event("input", { bubbles: true }));
+    restored.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     expect(JSON.parse(localStorage.getItem("verso:example-v1")!).drafts["checkout.coupon.applied"]).toBeUndefined();
 
     restored.value = "Total did not discount";
@@ -1631,6 +1635,216 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     const savedAfterVote = JSON.parse(localStorage.getItem("verso:example-v1")!);
     expect(savedAfterVote.drafts["checkout.coupon.applied"]).toBeUndefined();
     expect(savedAfterVote.records["checkout.coupon.applied"].note).toBe("Total did not discount");
+  });
+
+  it("debounces rapid note keystrokes to a single localStorage write and flushes cleared drafts on expiry", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    vi.useFakeTimers();
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+
+    const textarea = el.shadowRoot?.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    expect(textarea).not.toBeNull();
+    if (!textarea) return;
+    const text = "Coupon applied twice";
+    for (let i = 1; i <= text.length; i++) {
+      textarea.value = text.slice(0, i);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      vi.advanceTimersByTime(50);
+    }
+
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts).toBeUndefined();
+
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS - 51);
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"]).toBe(text);
+
+    // Clearing to empty string deletes the draft on timer expiry
+    setItemSpy.mockClear();
+    textarea.value = "";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"]).toBe(text);
+
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(
+      JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"],
+    ).toBeUndefined();
+  });
+
+  it("flushes pending drafts on focusout, pagehide, and hidden visibilitychange without duplicate timer writes", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    vi.useFakeTimers();
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+    const textarea = el.shadowRoot?.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    expect(textarea).not.toBeNull();
+    if (!textarea) return;
+
+    // focusout flushes immediately and cancels pending timer
+    textarea.value = "Flushed on focusout";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(setItemSpy).not.toHaveBeenCalled();
+    textarea.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"]).toBe(
+      "Flushed on focusout",
+    );
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    // pagehide flushes immediately and cancels pending timer
+    setItemSpy.mockClear();
+    textarea.value = "Flushed on pagehide";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    window.dispatchEvent(new Event("pagehide"));
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"]).toBe(
+      "Flushed on pagehide",
+    );
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    // visibilitychange only flushes when hidden
+    setItemSpy.mockClear();
+    textarea.value = "Flushed on hidden";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    const visSpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    visSpy.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"]).toBe(
+      "Flushed on hidden",
+    );
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels pending draft timers on navigate and vote so no duplicate trailing writes occur", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: { "checkout.coupon.applied": { start: "/cart/42", cart: "/cart/42", coupon: "WELCOME10" } },
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    vi.useFakeTimers();
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+    const root = el.shadowRoot;
+    const textarea = root?.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    expect(root).not.toBeNull();
+    expect(textarea).not.toBeNull();
+    if (!root || !textarea) return;
+
+    // navigate persists immediately and cancels pending draft timer
+    textarea.value = "Before navigate";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector<HTMLAnchorElement>('a[data-nav][href="/cart/42"]')?.click();
+    expect(assignSpy).toHaveBeenCalledWith("/cart/42");
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"]).toBe(
+      "Before navigate",
+    );
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    // vote persists immediately and cancels pending draft timer
+    setItemSpy.mockClear();
+    textarea.value = "Failure reason";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
+    const callsAfterVote = setItemSpy.mock.calls.length;
+    expect(callsAfterVote).toBeGreaterThan(0);
+    const savedAfterVote = JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}");
+    expect(savedAfterVote.drafts["checkout.coupon.applied"]).toBeUndefined();
+    expect(savedAfterVote.records["checkout.coupon.applied"].note).toBe("Failure reason");
+
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS);
+    expect(setItemSpy).toHaveBeenCalledTimes(callsAfterVote);
+  });
+
+  it("flushes pending drafts on disconnect, removes lifecycle listeners, and skips persist before manifest loads", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    vi.useFakeTimers();
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+    const winRemoveSpy = vi.spyOn(window, "removeEventListener");
+    const docRemoveSpy = vi.spyOn(document, "removeEventListener");
+
+    const textarea = el.shadowRoot?.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    expect(textarea).not.toBeNull();
+    if (!textarea) return;
+    textarea.value = "Flushed on disconnect";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    el.remove();
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(localStorage.getItem("verso:example-v1") ?? "{}").drafts["checkout.coupon.applied"]).toBe(
+      "Flushed on disconnect",
+    );
+    expect(winRemoveSpy).toHaveBeenCalledWith("pagehide", expect.any(Function));
+    expect(docRemoveSpy).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+
+    vi.advanceTimersByTime(DRAFT_PERSIST_MS);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    // Disconnecting before manifest fetch resolves never writes uninitialized state
+    localStorage.clear();
+    setItemSpy.mockClear();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise(() => {})),
+    );
+    const pendingEl = document.createElement("verso-overlay") as VersoOverlay;
+    pendingEl.setAttribute("server", SERVER);
+    document.body.append(pendingEl);
+    pendingEl.remove();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem("verso:example-v1")).toBeNull();
   });
 
   it("tracks setup completion without vars.start, falls back to Ready copy, and never reads vars.brand", async () => {
