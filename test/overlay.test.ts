@@ -591,6 +591,9 @@ describe("the overlay", () => {
     expect(root.querySelector("ui-drawer")?.hasAttribute("default-open")).toBe(true);
     expect(root.querySelector(".item-title")?.textContent).toBe("Unarchive releases payouts");
     expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
+    expect(JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}").drafts["campaigns.unarchive.reconcile"]).toBe(
+      "Draft note before resize",
+    );
 
     // Open Help and resize back above 768px -> preserves Help view and draft
     root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
@@ -601,7 +604,24 @@ describe("the overlay", () => {
 
     // Leave Help -> draft note is still preserved
     root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
-    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
+    const restoredTextarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    expect(restoredTextarea.value).toBe("Draft note before resize");
+
+    // Unflushed edits persist to localStorage on resize, and emptying removes the draft key
+    restoredTextarea.value = "Draft edited before resize";
+    media.wide.setMatches(false);
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft edited before resize");
+    expect(JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}").drafts["campaigns.unarchive.reconcile"]).toBe(
+      "Draft edited before resize",
+    );
+
+    const sheetTextarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    sheetTextarea.value = "";
+    media.wide.setMatches(true);
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("");
+    const savedAfterClear = JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}");
+    expect(savedAfterClear.drafts["campaigns.unarchive.reconcile"]).toBeUndefined();
+    expect("campaigns.unarchive.reconcile" in savedAfterClear.drafts).toBe(false);
 
     // Disconnecting unsubscribes both media-query listeners
     expect(media.wide.listeners.size).toBe(1);
@@ -1516,7 +1536,7 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     localStorage.clear();
     document.body.innerHTML = "";
     (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
-    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    createMediaController({ wide: true, coarse: false });
     assignSpy = vi.fn<(url: string | URL) => void>();
     vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
     vi.stubGlobal(
