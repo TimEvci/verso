@@ -183,7 +183,6 @@ ui-drawer-handle button::after { content: ""; position: absolute; left: 12px; ri
 .verdict-note { color: var(--text); }
 .finished-text { flex: 1; display: grid; gap: 1px; }
 .finished-text span { color: var(--text-3); font-size: 11.5px; }
-@media (prefers-reduced-motion: reduce) { .row.pop .status { animation: none; } .launcher, .launcher-label, .ring, .switch, .switch-thumb { transition: none; } }
 .row-meta { color: var(--text-3); font: 11.5px var(--mono); }
 .status { display: grid; place-items: center; color: var(--text-3); }
 .status.pass { color: var(--pass); } .status.fail, .status.skip.blocked { color: var(--fail); } .status.skip { color: var(--skip); }
@@ -230,7 +229,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 .source ul { list-style: none; margin: 0; padding: 6px 10px 8px; display: grid; gap: 3px; font: 11.5px/1.5 var(--mono); color: var(--text-2); }
 .source li { overflow-wrap: anywhere; }
 .waiting { display: flex; align-items: center; gap: 8px; color: var(--text-3); font-family: inherit; }
-.pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); animation: pulse 1.6s ease-in-out infinite; }
+.pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); animation: pulse 1.6s ease-in-out 3; }
 @keyframes pulse { 50% { opacity: .25; } }
 
 .btn {
@@ -319,6 +318,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 }
 
 .launcher-count, .sub, .row-when, .count, .back { font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .row.pop .status, .pulse { animation: none; } .launcher, .launcher-label, .ring, .switch, .switch-thumb { transition: none; } }
 @media (prefers-contrast: more) {
   :host { --border: var(--text-2); --border-2: var(--text-2); --control-edge: var(--text-2); --control-strong: var(--text); --focus: var(--text); --text-3: var(--text-2); }
   :focus-visible, .detail:focus-visible, .help:focus-visible { outline-width: 3px; outline-color: var(--text); }
