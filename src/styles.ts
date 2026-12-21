@@ -117,6 +117,7 @@ ui-drawer-handle button { width: 56px; min-width: var(--target-min); min-height:
 ui-drawer-handle button::after { content: ""; position: absolute; left: 12px; right: 12px; top: 50%; height: 4px; transform: translateY(-50%); border-radius: 999px; background: var(--control-edge); }
 
 .panel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.panel-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 
 .top { display: flex; align-items: center; gap: 10px; padding: 12px 12px 10px 16px; }
 .brand { color: var(--text); }

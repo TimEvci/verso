@@ -1131,12 +1131,14 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     expect(root.querySelector("[data-detail]")).toBeTruthy();
   });
 
-  it("executes a single localStorage write and a single panel innerHTML update when clicking a list row", async () => {
+  it("executes a single localStorage write and a single panel-body innerHTML update without rewriting panel when clicking a list row", async () => {
     const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
     const panel = root.querySelector<HTMLElement>("[data-panel]")!;
+    const body = root.querySelector<HTMLElement>("[data-panel-body]")!;
     const setItemSpy = vi.spyOn(localStorage, "setItem");
 
-    let innerHtmlWrites = 0;
+    let panelWrites = 0;
+    let bodyWrites = 0;
     const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML")!;
     Object.defineProperty(panel, "innerHTML", {
       configurable: true,
@@ -1144,7 +1146,17 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
         return descriptor.get!.call(this);
       },
       set(value: string) {
-        innerHtmlWrites += 1;
+        panelWrites += 1;
+        descriptor.set!.call(this, value);
+      },
+    });
+    Object.defineProperty(body, "innerHTML", {
+      configurable: true,
+      get() {
+        return descriptor.get!.call(this);
+      },
+      set(value: string) {
+        bodyWrites += 1;
         descriptor.set!.call(this, value);
       },
     });
@@ -1153,9 +1165,137 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     row.click();
 
     expect(setItemSpy).toHaveBeenCalledTimes(1);
-    expect(innerHtmlWrites).toBe(1);
+    expect(panelWrites).toBe(0);
+    expect(bodyWrites).toBe(1);
     expect(root.querySelector("[data-detail]")).toBeTruthy();
     expect(root.activeElement?.hasAttribute("data-detail")).toBe(true);
+  });
+
+  it("keeps persistent drawer header elements and valid dialog ARIA references across view transitions", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
+    const dialog = root.querySelector<HTMLElement>('ui-drawer-content[role="dialog"]')!;
+    const title = root.querySelector<HTMLElement>("ui-drawer-title")!;
+    const description = root.querySelector<HTMLElement>("ui-drawer-description")!;
+    const helpBtn = root.querySelector<HTMLButtonElement>('header.top [data-do="help"]')!;
+    const closeEl = root.querySelector<HTMLElement>("header.top ui-drawer-close")!;
+
+    const expectValidDialogAria = (expectedSummary: string) => {
+      expect(dialog.getAttribute("aria-labelledby")).toBe(title.id);
+      expect(dialog.getAttribute("aria-describedby")).toBe(description.id);
+      expect(dialog.hasAttribute("aria-label")).toBe(false);
+      expect(title.id).toBeTruthy();
+      expect(description.id).toBeTruthy();
+      expect(root.querySelector("ui-drawer-title")).toBe(title);
+      expect(root.querySelector("ui-drawer-description")).toBe(description);
+      expect(root.querySelector('header.top [data-do="help"]')).toBe(helpBtn);
+      expect(root.querySelector("header.top ui-drawer-close")).toBe(closeEl);
+      expect(title.textContent).toBe(MANIFEST.title);
+      expect(description.textContent).toContain(expectedSummary);
+    };
+
+    // Initial mount (list view)
+    expectValidDialogAria("0 of 2 checked");
+
+    // Navigate to detail view
+    root.querySelector<HTMLButtonElement>('[data-row="0"]')!.click();
+    expectValidDialogAria("0 of 2 checked");
+
+    // Open help view
+    helpBtn.click();
+    expect(helpBtn.getAttribute("aria-pressed")).toBe("true");
+    expectValidDialogAria("0 of 2 checked");
+
+    // Toggle single-key shortcuts inside help view
+    root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')!.click();
+    expectValidDialogAria("0 of 2 checked");
+    root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')!.click();
+    expectValidDialogAria("0 of 2 checked");
+
+    // Close help -> detail view, vote Pass -> advances to check 2 with updated summary
+    helpBtn.click();
+    expect(helpBtn.getAttribute("aria-pressed")).toBe("false");
+    root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]')!.click();
+    expectValidDialogAria("1 of 2 checked");
+
+    // Return to list view
+    root.querySelector<HTMLButtonElement>('[data-do="back"]')!.click();
+    expectValidDialogAria("1 of 2 checked");
+  });
+
+  it("links Fail note validation error via aria-invalid and aria-describedby and clears it in place on non-whitespace input", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+
+    // Trigger Fail with an empty note
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+
+    const errorEl = root.querySelector<HTMLParagraphElement>("p#verso-note-error.error");
+    const textarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    expect(errorEl).not.toBeNull();
+    expect(errorEl?.getAttribute("role")).toBe("alert");
+    expect(textarea.getAttribute("aria-invalid")).toBe("true");
+    expect(textarea.getAttribute("aria-describedby")).toBe("verso-note-error");
+    expect(root.activeElement).toBe(textarea);
+
+    // Whitespace-only input keeps the validation error active
+    textarea.value = "   ";
+    textarea.setSelectionRange(3, 3);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector("#verso-note-error")).not.toBeNull();
+    expect(textarea.getAttribute("aria-invalid")).toBe("true");
+    expect(textarea.getAttribute("aria-describedby")).toBe("verso-note-error");
+
+    // Non-whitespace input clears the error in place without replacing textarea or losing focus/caret
+    textarea.value = "Button broke";
+    textarea.setSelectionRange(6, 6);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector("textarea[data-note]")).toBe(textarea);
+    expect(root.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(6);
+    expect(textarea.selectionEnd).toBe(6);
+    expect(root.querySelector("#verso-note-error")).toBeNull();
+    expect(textarea.hasAttribute("aria-invalid")).toBe(false);
+    expect(textarea.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("clears note validation error when navigating to another check or submitting a valid vote", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+
+    // Trigger note error then navigate to next check
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+    expect(root.querySelector("#verso-note-error")).not.toBeNull();
+    expect(root.querySelector("textarea[data-note]")?.getAttribute("aria-invalid")).toBe("true");
+
+    root.querySelector<HTMLButtonElement>('[data-do="back"]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-do="go:1"]')!.click();
+    expect(root.querySelector("#verso-note-error")).toBeNull();
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-invalid")).toBe(false);
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-describedby")).toBe(false);
+
+    // Trigger note error on last item then submit a valid Pass vote
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+    expect(root.querySelector("#verso-note-error")).not.toBeNull();
+    root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]')!.click();
+    expect(root.querySelector("#verso-note-error")).toBeNull();
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-invalid")).toBe(false);
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("renders command failures as alerts without marking textarea[data-note] invalid", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+    fetchMock.mockImplementationOnce(async () =>
+      jsonResponse({ code: 1, stdout: "", stderr: "command exited with 1" }),
+    );
+
+    root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')!.click();
+    await flushMicrotasks();
+
+    const errorEl = root.querySelector<HTMLParagraphElement>("p.error[role='alert']");
+    const textarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    expect(errorEl).not.toBeNull();
+    expect(errorEl?.id).toBe("");
+    expect(errorEl?.textContent).toContain("ping failed:");
+    expect(textarea.hasAttribute("aria-invalid")).toBe(false);
+    expect(textarea.hasAttribute("aria-describedby")).toBe(false);
   });
 });
 
