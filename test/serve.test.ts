@@ -9,6 +9,7 @@ import { gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import * as manifestModule from "../src/manifest";
+import * as regexModule from "../src/regex";
 import {
   createVersoServer,
   isAllowedHost,
@@ -20,6 +21,7 @@ import {
 import { raw } from "./fixtures";
 
 vi.mock("../src/manifest", { spy: true });
+vi.mock("../src/regex", { spy: true });
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
@@ -717,6 +719,77 @@ describe("manifest and bundle watching", () => {
 
     const poll = await (await fetch(`${cacheBase}/evidence/missing?offset=0`)).json();
     expect(poll).toEqual({ offset: 0, entries: [], reset: true });
+  });
+
+  it("reuses precompiled evidence regexes across polls and recompiles when checklist.yaml changes", async () => {
+    const regexDir = mkdtempSync(path.join(tmpdir(), "verso-regex-cache-"));
+    const regexManifest = path.join(regexDir, "checklist.yaml");
+    const regexLog = path.join(regexDir, "app.log");
+    const regexServer = createVersoServer({
+      manifestFile: regexManifest,
+      resultsDir: path.join(regexDir, "results"),
+    });
+    const validateSpy = vi.mocked(regexModule.validateEvidenceRegex);
+    try {
+      writeFileSync(regexManifest, stringify(raw));
+      writeFileSync(regexLog, "boot\n");
+      await new Promise<void>((resolve) => regexServer.listen(0, "127.0.0.1", resolve));
+      const regexBase = `http://127.0.0.1:${(regexServer.address() as AddressInfo).port}`;
+
+      validateSpy.mockClear();
+      const { offset: mark } = (await (await fetch(`${regexBase}/evidence/emails`)).json()) as { offset: number };
+      expect(validateSpy).toHaveBeenCalledTimes(1);
+
+      validateSpy.mockClear();
+      appendFileSync(regexLog, '{"message":"📧 Sending Email to: first"}\n');
+      const poll1 = (await (await fetch(`${regexBase}/evidence/emails?offset=${mark}`)).json()) as {
+        offset: number;
+        entries: { groups: { to: string } }[];
+        reset: boolean;
+      };
+      expect(poll1.reset).toBe(false);
+      expect(poll1.entries.map((e) => e.groups.to)).toEqual(["first"]);
+
+      appendFileSync(regexLog, '{"message":"📧 Sending Email to: second"}\n');
+      const poll2 = (await (await fetch(`${regexBase}/evidence/emails?offset=${poll1.offset}`)).json()) as {
+        offset: number;
+        entries: { groups: { to: string } }[];
+        reset: boolean;
+      };
+      expect(poll2.reset).toBe(false);
+      expect(poll2.entries.map((e) => e.groups.to)).toEqual(["second"]);
+      expect(validateSpy).not.toHaveBeenCalled();
+
+      // Update the evidence regex in checklist.yaml and wait for reload
+      const updated = structuredClone(raw);
+      updated.evidence.emails.match = 'Dispatched Mail to: (?<to>[^"\\s]+)';
+      writeFileSync(regexManifest, stringify(updated));
+
+      await waitFor(async () => {
+        const res = await fetch(`${regexBase}/manifest.json`);
+        if (res.status !== 200) return false;
+        const data = (await res.json()) as { evidence: { emails: { match: string } } };
+        return data.evidence.emails.match === updated.evidence.emails.match;
+      });
+      expect(validateSpy).toHaveBeenCalledTimes(1);
+
+      validateSpy.mockClear();
+      appendFileSync(
+        regexLog,
+        '{"message":"📧 Sending Email to: ignored"}\n{"message":"Dispatched Mail to: reloaded"}\n',
+      );
+      const poll3 = (await (await fetch(`${regexBase}/evidence/emails?offset=${poll2.offset}`)).json()) as {
+        offset: number;
+        entries: { groups: { to: string } }[];
+        reset: boolean;
+      };
+      expect(poll3.reset).toBe(false);
+      expect(poll3.entries.map((e) => e.groups.to)).toEqual(["reloaded"]);
+      expect(validateSpy).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve) => regexServer.close(() => resolve()));
+      rmSync(regexDir, { recursive: true, force: true });
+    }
   });
 
   it("cleans up watchers and pending debounce timers on server.close()", async () => {

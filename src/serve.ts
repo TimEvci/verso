@@ -57,6 +57,7 @@ type ManifestSnapshot =
       appOrigin: string;
       cors: Record<string, string>;
       manifestJson: Buffer;
+      evidencePatterns: Map<string, RegExp>;
     }
   | {
       ok: false;
@@ -106,6 +107,9 @@ async function loadManifestSnapshot(file: string): Promise<ManifestSnapshot> {
   try {
     const raw = await readFile(file, "utf8");
     const manifest = parseManifest(parseYaml(raw), hash);
+    const evidencePatterns = new Map<string, RegExp>(
+      Object.entries(manifest.evidence).map(([key, source]) => [key, new RegExp(source.match)]),
+    );
     const appOrigin = new URL(manifest.app).origin;
     const cors = {
       "access-control-allow-origin": appOrigin,
@@ -119,6 +123,7 @@ async function loadManifestSnapshot(file: string): Promise<ManifestSnapshot> {
       appOrigin,
       cors,
       manifestJson: Buffer.from(JSON.stringify(sanitizeManifest(manifest)), "utf8"),
+      evidencePatterns,
     };
   } catch (error) {
     return { ok: false, error: (error as Error).message };
@@ -143,9 +148,9 @@ export function parseEvidenceOffset(raw: string | null): number | null {
   return offset === 0 ? 0 : offset;
 }
 
-export async function readEvidence(
+async function readEvidenceWithPattern(
   file: string,
-  match: string,
+  pattern: RegExp,
   offset: number,
 ): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
   if (!Number.isSafeInteger(offset) || offset < 0) {
@@ -160,12 +165,9 @@ export async function readEvidence(
   for await (const chunk of createReadStream(file, { start, end: size - 1 })) {
     chunks.push(chunk as Buffer);
   }
-  const check = validateEvidenceRegex(match);
-  if (!check.ok) throw new Error(check.reason);
   const buffer = Buffer.concat(chunks);
   const lastNewline = buffer.lastIndexOf(0x0a);
   if (lastNewline === -1) return { offset: start, entries: [], reset };
-  const pattern = new RegExp(match);
   const entries: EvidenceEntry[] = [];
   const lines = buffer.subarray(0, lastNewline).toString("utf8").split("\n");
   const startedAt = performance.now();
@@ -181,6 +183,16 @@ export async function readEvidence(
     entries.push({ line, text: found[0], groups });
   }
   return { offset: start + lastNewline + 1, entries, reset };
+}
+
+export async function readEvidence(
+  file: string,
+  match: string,
+  offset: number,
+): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
+  const check = validateEvidenceRegex(match);
+  if (!check.ok) throw new Error(check.reason);
+  return readEvidenceWithPattern(file, new RegExp(match), offset);
 }
 
 function runCommand(command: string, cwd: string) {
@@ -466,7 +478,7 @@ export function createVersoServer({
         response.end(JSON.stringify({ error: snapshot.error }));
         return;
       }
-      const { manifest, appOrigin, cors, manifestJson } = snapshot;
+      const { manifest, appOrigin, cors, manifestJson, evidencePatterns } = snapshot;
       corsHeaders = cors;
       const send = (status: number, payload: unknown, type = "application/json") => {
         response.writeHead(status, { "content-type": type, ...cors });
@@ -517,12 +529,13 @@ export function createVersoServer({
       const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
       if (request.method === "GET" && evidence) {
         const source = manifest.evidence[evidence[1]];
-        if (!source) return send(404, { error: "No such evidence source" });
+        const pattern = evidencePatterns.get(evidence[1]);
+        if (!source || !pattern) return send(404, { error: "No such evidence source" });
         const offset = parseEvidenceOffset(url.searchParams.get("offset"));
         if (offset === null) return send(400, { error: "Invalid offset" });
         const file = path.resolve(baseDir, source.file);
         if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
-        return send(200, await readEvidence(file, source.match, offset));
+        return send(200, await readEvidenceWithPattern(file, pattern, offset));
       }
       const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
       if (request.method === "POST" && run) {
