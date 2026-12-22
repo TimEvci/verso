@@ -1,5 +1,3 @@
-import "@ui-sdk/web/drawer";
-import uiCss from "./drawer.css";
 import {
   failNoteError,
   formatShortcut,
@@ -83,6 +81,21 @@ type FocusTarget =
   | { kind: "fallback" };
 
 type ViewMode = "help" | "detail" | "list";
+
+const SHEET_SNAP_MID = 0.55;
+const SHEET_SNAP_FULL = 0.94;
+const SHEET_DISMISS_THRESHOLD = 0.3;
+const SHEET_SNAP_SPLIT = (SHEET_SNAP_MID + SHEET_SNAP_FULL) / 2;
+
+type SheetSnap = typeof SHEET_SNAP_MID | typeof SHEET_SNAP_FULL;
+
+interface SheetDrag {
+  pointerId: number;
+  startY: number;
+  startHeight: number;
+  currentHeight: number;
+  moved: boolean;
+}
 
 const escapeAttr = (value: string) => value.replace(/["\\]/g, "\\$&");
 
@@ -225,6 +238,10 @@ export class VersoOverlay extends HTMLElement {
   private wideQuery?: MediaQueryList;
   private coarseQuery?: MediaQueryList;
   private shellWide?: boolean;
+  private open = false;
+  private sheetSnap: SheetSnap = SHEET_SNAP_MID;
+  private sheetDrag: SheetDrag | null = null;
+  private suppressHandleClick = false;
   private connectGen = 0;
   private focusFrame = 0;
   private lastView?: { itemId: string; mode: ViewMode };
@@ -244,7 +261,7 @@ export class VersoOverlay extends HTMLElement {
     }
     const gen = ++this.connectGen;
     const sheet = new CSSStyleSheet();
-    sheet.replaceSync(`${uiCss}\n${overlayCss}`);
+    sheet.replaceSync(overlayCss);
     this.root.adoptedStyleSheets = [sheet];
     const response = await fetch(`${this.server}/manifest.json`);
     if (gen !== this.connectGen) return;
@@ -286,6 +303,7 @@ export class VersoOverlay extends HTMLElement {
       cancelAnimationFrame(this.focusFrame);
       this.focusFrame = 0;
     }
+    this.sheetDrag = null;
     document.removeEventListener("keydown", this.onKey, true);
     this.wideQuery?.removeEventListener?.("change", this.onWideChange);
     this.coarseQuery?.removeEventListener?.("change", this.onPointerChange);
@@ -318,12 +336,12 @@ export class VersoOverlay extends HTMLElement {
     return (this.manifest as Manifest).items[this.saved.current] as Item;
   }
 
-  private get drawer() {
-    return this.root.querySelector("ui-drawer") as (HTMLElement & { open: boolean }) | null;
+  private get drawerContent() {
+    return this.root.querySelector<HTMLElement>("[data-drawer-content]");
   }
 
   private get isOpen() {
-    return Boolean(this.drawer?.open);
+    return this.open;
   }
 
   private schedulePanelFocus() {
@@ -334,10 +352,43 @@ export class VersoOverlay extends HTMLElement {
     });
   }
 
+  private syncShellState() {
+    const launcher = this.root.querySelector<HTMLElement>("[data-launcher]");
+    const content = this.drawerContent;
+    const backdrop = this.root.querySelector<HTMLElement>("[data-backdrop]");
+    launcher?.toggleAttribute("data-open", this.open);
+    launcher?.setAttribute("aria-expanded", String(this.open));
+    content?.toggleAttribute("hidden", !this.open);
+    if (!content) return;
+    if (this.shellWide) {
+      content.setAttribute("aria-modal", "false");
+      backdrop?.setAttribute("hidden", "");
+      return;
+    }
+    content.style.setProperty("--sheet-height", `${Math.round(this.sheetSnap * 100)}dvh`);
+    content.dataset.snap = String(this.sheetSnap);
+    const modal = this.open && this.sheetSnap > SHEET_SNAP_MID;
+    content.setAttribute("aria-modal", String(modal));
+    backdrop?.toggleAttribute("hidden", !modal);
+  }
+
+  private setSheetSnap(snap: SheetSnap) {
+    this.sheetSnap = snap;
+    this.syncShellState();
+  }
+
+  private toggleSheetSnap() {
+    this.setSheetSnap(this.sheetSnap === SHEET_SNAP_MID ? SHEET_SNAP_FULL : SHEET_SNAP_MID);
+  }
+
   private setOpen(open: boolean) {
-    const drawer = this.drawer;
-    if (!drawer) return;
-    drawer.open = open;
+    const content = this.drawerContent;
+    if (!content) return;
+    this.open = open;
+    if (open && !this.shellWide) this.sheetSnap = SHEET_SNAP_MID;
+    this.sheetDrag = null;
+    content.removeAttribute("data-dragging");
+    this.syncShellState();
     this.saved.folded = !open;
     this.persist();
     if (open) this.schedulePanelFocus();
@@ -675,14 +726,29 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private onClick(event: Event) {
-    const target = (event.target as HTMLElement).closest<HTMLElement>("[data-do], a[data-nav]");
+    const target = (event.target as HTMLElement).closest<HTMLElement>(
+      "[data-do], [data-launcher], [data-handle-btn], a[data-nav]",
+    );
     if (!target) return;
+    if (target.matches("[data-launcher]")) {
+      this.setOpen(true);
+      return;
+    }
+    if (target.matches("[data-handle-btn]")) {
+      if (this.suppressHandleClick) {
+        this.suppressHandleClick = false;
+        return;
+      }
+      this.toggleSheetSnap();
+      return;
+    }
     if (target.matches("a[data-nav]")) {
       event.preventDefault();
       this.navigate(target.getAttribute("href") ?? "/");
       return;
     }
     const [action, value = ""] = (target.dataset.do ?? "").split(":");
+    if (action === "close") this.setOpen(false);
     if (action === "go") this.go(Number(value), true, true);
     if (action === "back") this.showDetail(false);
     if (action === "vote") this.vote(value as Vote);
@@ -739,13 +805,13 @@ export class VersoOverlay extends HTMLElement {
   private onViewportChange() {
     if (!this.manifest) return;
     const wide = this.wide;
-    if (this.drawer && this.shellWide === wide) return;
+    if (this.drawerContent && this.shellWide === wide) return;
     const noteEl = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
     const noteFocused = noteEl !== null && this.root.activeElement === noteEl;
     const selectionStart = noteFocused ? noteEl.selectionStart : null;
     const selectionEnd = noteFocused ? noteEl.selectionEnd : null;
     if (noteEl) this.setDraft(this.item.id, noteEl.value);
-    if (this.drawer) this.saved.folded = !this.isOpen;
+    if (this.drawerContent) this.saved.folded = !this.isOpen;
     this.shell();
     this.render();
     if (noteFocused) {
@@ -757,49 +823,127 @@ export class VersoOverlay extends HTMLElement {
     }
   }
 
+  private bindMobileHandle() {
+    const handle = this.root.querySelector<HTMLElement>("[data-handle]");
+    const handleBtn = this.root.querySelector<HTMLButtonElement>("[data-handle-btn]");
+    if (!handle || !handleBtn) return;
+
+    const finishDrag = (event: PointerEvent) => {
+      const drag = this.sheetDrag;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      this.sheetDrag = null;
+      try {
+        handle.releasePointerCapture?.(event.pointerId);
+      } catch {}
+      this.drawerContent?.removeAttribute("data-dragging");
+      if (!drag.moved) return;
+      this.suppressHandleClick = true;
+      queueMicrotask(() => {
+        this.suppressHandleClick = false;
+      });
+      if (event.type === "pointercancel") {
+        this.syncShellState();
+        return;
+      }
+      const vh = window.innerHeight || 800;
+      const ratio = drag.currentHeight / vh;
+      if (ratio < SHEET_DISMISS_THRESHOLD) this.setOpen(false);
+      else if (ratio >= SHEET_SNAP_SPLIT) this.setSheetSnap(SHEET_SNAP_FULL);
+      else this.setSheetSnap(SHEET_SNAP_MID);
+    };
+
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      const content = this.drawerContent;
+      if (!content || !this.open) return;
+      const vh = window.innerHeight || 800;
+      const measured = content.getBoundingClientRect().height;
+      const startHeight = measured > 0 ? measured : vh * this.sheetSnap;
+      this.sheetDrag = {
+        pointerId: event.pointerId,
+        startY: event.clientY,
+        startHeight,
+        currentHeight: startHeight,
+        moved: false,
+      };
+      try {
+        handle.setPointerCapture?.(event.pointerId);
+      } catch {}
+    });
+
+    handle.addEventListener("pointermove", (event) => {
+      const drag = this.sheetDrag;
+      const content = this.drawerContent;
+      if (!drag || !content || event.pointerId !== drag.pointerId) return;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.abs(dy) < 4) return;
+      drag.moved = true;
+      content.setAttribute("data-dragging", "");
+      const vh = window.innerHeight || 800;
+      const nextHeight = Math.max(0, Math.min(vh * SHEET_SNAP_FULL, drag.startHeight - dy));
+      drag.currentHeight = nextHeight;
+      content.style.setProperty("--sheet-height", `${nextHeight}px`);
+      const modal = nextHeight / vh > SHEET_SNAP_MID;
+      content.setAttribute("aria-modal", String(modal));
+      this.root.querySelector<HTMLElement>("[data-backdrop]")?.toggleAttribute("hidden", !modal);
+    });
+
+    handle.addEventListener("pointerup", finishDrag);
+    handle.addEventListener("pointercancel", finishDrag);
+
+    handleBtn.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        this.toggleSheetSnap();
+      }
+    });
+  }
+
   private shell() {
     const wide = this.wide;
     this.shellWide = wide;
-    const placement = wide
-      ? 'side="right" modal="false" close-on-outside-press="false" driver="pointer"'
-      : 'side="bottom" snap-points="0.55,0.94" modal-above="0.55"';
-    this.drawer?.remove();
-    this.root.innerHTML = "<div data-portal></div>";
+    this.sheetDrag = null;
+    this.open = !this.saved.folded;
+    this.sheetSnap = SHEET_SNAP_MID;
+    this.root.innerHTML = "";
     const template = document.createElement("template");
     template.innerHTML = `
-      <ui-drawer ${placement} container="[data-portal]" ${this.saved.folded ? "" : "default-open"} dismissible="false">
-        <ui-drawer-trigger><button class="launcher" data-launcher aria-keyshortcuts="Alt+V"></button></ui-drawer-trigger>
-        <ui-drawer-content class="${wide ? "side" : "sheet"}" ${this.saved.folded ? "hidden" : ""} initial-focus="none" final-focus="none">
-          ${wide ? "" : '<ui-drawer-handle><button aria-label="Resize the checklist"></button></ui-drawer-handle>'}
+      <button type="button" class="launcher" data-launcher aria-keyshortcuts="Alt+V"></button>
+      ${wide ? "" : '<div class="backdrop" data-backdrop hidden></div>'}
+      <div class="viewport" data-viewport data-side="${wide ? "right" : "bottom"}">
+        <div
+          class="drawer-content ${wide ? "side" : "sheet"}"
+          data-drawer-content
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby="verso-title"
+          aria-describedby="verso-description"
+        >
+          ${wide ? "" : '<div class="drawer-handle" data-handle><button type="button" data-handle-btn aria-label="Resize the checklist"></button></div>'}
           <div class="panel" data-panel>
             <header class="top">
               <span class="brand">${ICONS.mark}</span>
               <div class="heading">
-                <ui-drawer-title class="title"></ui-drawer-title>
-                <ui-drawer-description class="sub"></ui-drawer-description>
+                <h1 id="verso-title" class="title"></h1>
+                <p id="verso-description" class="sub"></p>
               </div>
-              <button class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="false"><span class="icon-glyph" aria-hidden="true">?</span></button>
-              <ui-drawer-close><button class="icon" aria-label="Close (Escape)">${ICONS.close}</button></ui-drawer-close>
+              <button type="button" class="icon" data-do="help" aria-label="Keyboard shortcuts" aria-pressed="false"><span class="icon-glyph" aria-hidden="true">?</span></button>
+              <button type="button" class="icon" data-do="close" aria-label="Close (Escape)">${ICONS.close}</button>
             </header>
             <div class="segments" aria-hidden="true"></div>
             <div class="panel-body" data-panel-body></div>
           </div>
-        </ui-drawer-content>
-      </ui-drawer>`;
+        </div>
+      </div>`;
     this.root.append(template.content);
-    const drawer = this.drawer as HTMLElement;
-    drawer.addEventListener("openchange", (event) => {
-      const open = (event as CustomEvent<{ value: boolean }>).detail.value;
-      this.saved.folded = !open;
-      this.persist();
-      if (open) this.schedulePanelFocus();
-    });
+    this.syncShellState();
+    if (!wide) this.bindMobileHandle();
   }
 
   private render() {
     const manifest = this.manifest;
     if (!manifest) return;
-    if (!this.drawer) this.shell();
+    if (!this.drawerContent) this.shell();
     const item = this.item;
     const summary = summarize(manifest, this.saved.records);
     const record = currentVote(this.saved.records, item);
@@ -1031,9 +1175,9 @@ export class VersoOverlay extends HTMLElement {
         ${this.output ? `<p class="toast" role="status">${escapeHtml(this.output)}</p>` : ""}
       </footer>`;
 
-    const titleEl = panel.querySelector<HTMLElement>("ui-drawer-title");
+    const titleEl = panel.querySelector<HTMLElement>("#verso-title");
     if (titleEl && titleEl.textContent !== manifest.title) titleEl.textContent = manifest.title;
-    const descEl = panel.querySelector<HTMLElement>("ui-drawer-description");
+    const descEl = panel.querySelector<HTMLElement>("#verso-description");
     if (descEl) {
       descEl.innerHTML = `<span class="dot ${summary.status}"></span>${done} of ${summary.total} checked${summary.failed ? ` · ${summary.failed} failed` : ""}${blockedSkipText ? ` · ${blockedSkipText}` : ""}`;
     }
