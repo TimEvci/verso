@@ -910,9 +910,88 @@ describe("the overlay", () => {
     expect(touch.root.activeElement).toBe(touchHelpEl);
     const touchHelp = touchHelpEl?.textContent ?? "";
     expect(touchHelp).toContain("Reviewing on touch");
+    expect(touchHelp).toContain("Single-key shortcuts");
     expect(touchHelp).not.toMatch(/[⌥⌘↵]/);
-    touch.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
-    touch.root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+
+    // Single-key shortcuts switch is exposed in touch Help, persists, retains focus, and disables single-key shortcuts
+    const touchSwitch = touch.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]');
+    expect(touchSwitch).not.toBeNull();
+    expect(touchSwitch?.getAttribute("role")).toBe("switch");
+    expect(touchSwitch?.getAttribute("aria-checked")).toBe("true");
+    expect(touchSwitch?.getAttribute("aria-labelledby")).toBe("verso-single-keys-label");
+    expect(touchSwitch?.getAttribute("aria-describedby")).toBe("verso-single-keys-desc");
+
+    touchSwitch?.click();
+    const toggledTouchSwitch = touch.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]');
+    expect(toggledTouchSwitch?.getAttribute("aria-checked")).toBe("false");
+    expect(localStorage.getItem(PREFS_KEY)).toBe(JSON.stringify({ singleKeyShortcuts: false }));
+    expect(touch.root.activeElement).toBe(toggledTouchSwitch);
+
+    // Dynamic pointer change preserves focus on the shared switch control
+    touch.media.coarse.setMatches(false);
+    expect(touch.root.activeElement).toBe(touch.root.querySelector('[data-do="toggle-single-keys"]'));
+    touch.media.coarse.setMatches(true);
+    expect(touch.root.activeElement).toBe(touch.root.querySelector('[data-do="toggle-single-keys"]'));
+
+    // With single-key shortcuts off, ? is ignored while Escape still closes Help
+    const ignoredQuestion = new KeyboardEvent("keydown", {
+      key: "?",
+      code: "Slash",
+      shiftKey: true,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector("section.help[data-help]")?.dispatchEvent(ignoredQuestion);
+    expect(ignoredQuestion.defaultPrevented).toBe(false);
+    expect(touch.root.querySelector("section.help[data-help]")).not.toBeNull();
+
+    const closeTouchHelp = new KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector("section.help[data-help]")?.dispatchEvent(closeTouchHelp);
+    expect(closeTouchHelp.defaultPrevented).toBe(true);
+    expect(touch.root.querySelector("section.help[data-help]")).toBeNull();
+
+    // In list view, single-key "1" is ignored while Enter still opens the selected check
+    const ignoredDigit = new KeyboardEvent("keydown", {
+      key: "1",
+      code: "Digit1",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector('[data-row="0"]')?.dispatchEvent(ignoredDigit);
+    expect(ignoredDigit.defaultPrevented).toBe(false);
+    expect(touch.root.querySelector("[data-detail]")).toBeNull();
+
+    const openDetailEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector('[data-row="0"]')?.dispatchEvent(openDetailEnter);
+    expect(openDetailEnter.defaultPrevented).toBe(true);
+    expect(touch.root.querySelector("[data-detail]")).not.toBeNull();
+
+    // In detail view, single-key "p" is ignored
+    const ignoredPass = new KeyboardEvent("keydown", {
+      key: "p",
+      code: "KeyP",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector("[data-detail]")?.dispatchEvent(ignoredPass);
+    expect(ignoredPass.defaultPrevented).toBe(false);
+    expect(touch.root.querySelector(".verdict")).toBeNull();
+
     touch.root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
     expect(touch.root.querySelector(".error")?.textContent).toBe("Say what is wrong, then tap Fail.");
   });
@@ -935,6 +1014,9 @@ describe("the overlay", () => {
     expect(root.querySelector("ui-drawer")?.hasAttribute("default-open")).toBe(true);
     expect(root.querySelector(".item-title")?.textContent).toBe("Unarchive releases payouts");
     expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
+    expect(JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}").drafts["campaigns.unarchive.reconcile"]).toBe(
+      "Draft note before resize",
+    );
 
     // Open Help and resize back above 768px -> preserves Help view and draft
     root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
@@ -945,7 +1027,24 @@ describe("the overlay", () => {
 
     // Leave Help -> draft note is still preserved
     root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
-    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
+    const restoredTextarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    expect(restoredTextarea.value).toBe("Draft note before resize");
+
+    // Unflushed edits persist to localStorage on resize, and emptying removes the draft key
+    restoredTextarea.value = "Draft edited before resize";
+    media.wide.setMatches(false);
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft edited before resize");
+    expect(JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}").drafts["campaigns.unarchive.reconcile"]).toBe(
+      "Draft edited before resize",
+    );
+
+    const sheetTextarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    sheetTextarea.value = "";
+    media.wide.setMatches(true);
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("");
+    const savedAfterClear = JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}");
+    expect(savedAfterClear.drafts["campaigns.unarchive.reconcile"]).toBeUndefined();
+    expect("campaigns.unarchive.reconcile" in savedAfterClear.drafts).toBe(false);
 
     // Disconnecting unsubscribes both media-query listeners
     expect(media.wide.listeners.size).toBe(1);
@@ -1446,6 +1545,61 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(140);
   });
 
+  it("mounts Copy, Save, and action toasts inside .dock rather than .detail while preserving scrollTop", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+    root.querySelector<HTMLElement>(".detail")!.scrollTop = 180;
+
+    // Action command toast mounts in .dock after .foot
+    root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')!.click();
+    await flushMicrotasks();
+    let dock = root.querySelector<HTMLElement>(".dock")!;
+    let toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(toast?.textContent).toBe("pong");
+    expect(dock.lastElementChild).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+    expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(180);
+
+    // Copy toast mounts in .dock after .foot
+    root.querySelector<HTMLButtonElement>('[data-do="copy"]')!.click();
+    await flushMicrotasks();
+    dock = root.querySelector<HTMLElement>(".dock")!;
+    toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(toast?.textContent).toBe("Results copied as Markdown.");
+    expect(dock.lastElementChild).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+    expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(180);
+
+    // Save toast mounts in .dock after .foot
+    root.querySelector<HTMLButtonElement>('[data-do="save"]')!.click();
+    await flushMicrotasks();
+    dock = root.querySelector<HTMLElement>(".dock")!;
+    toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(toast?.textContent).toBe("Results saved to verso-results.md");
+    expect(dock.lastElementChild).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+    expect(root.querySelector<HTMLElement>(".detail")!.scrollTop).toBe(180);
+  });
+
+  it("keeps .error at the top of .dock and .toast below .foot when both are present", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+
+    root.querySelector<HTMLButtonElement>('[data-do="copy"]')!.click();
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+
+    const dock = root.querySelector<HTMLElement>(".dock")!;
+    const error = dock.querySelector<HTMLElement>('p.error[role="alert"]');
+    const foot = dock.querySelector<HTMLElement>(".foot");
+    const toast = dock.querySelector<HTMLElement>('p.toast[role="status"]');
+    expect(error).toBeTruthy();
+    expect(foot).toBeTruthy();
+    expect(toast?.textContent).toBe("Results copied as Markdown.");
+    expect(dock.firstElementChild).toBe(error);
+    expect(dock.lastElementChild).toBe(toast);
+    expect(foot!.nextElementSibling).toBe(toast);
+    expect(root.querySelector(".detail .toast")).toBeNull();
+  });
+
   it("preserves list scrollTop on toast in list view", async () => {
     const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
     root.querySelector<HTMLElement>(".list")!.scrollTop = 95;
@@ -1475,12 +1629,14 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     expect(root.querySelector("[data-detail]")).toBeTruthy();
   });
 
-  it("executes a single localStorage write and a single panel innerHTML update when clicking a list row", async () => {
+  it("executes a single localStorage write and a single panel-body innerHTML update without rewriting panel when clicking a list row", async () => {
     const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
     const panel = root.querySelector<HTMLElement>("[data-panel]")!;
+    const body = root.querySelector<HTMLElement>("[data-panel-body]")!;
     const setItemSpy = vi.spyOn(localStorage, "setItem");
 
-    let innerHtmlWrites = 0;
+    let panelWrites = 0;
+    let bodyWrites = 0;
     const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML")!;
     Object.defineProperty(panel, "innerHTML", {
       configurable: true,
@@ -1488,7 +1644,17 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
         return descriptor.get!.call(this);
       },
       set(value: string) {
-        innerHtmlWrites += 1;
+        panelWrites += 1;
+        descriptor.set!.call(this, value);
+      },
+    });
+    Object.defineProperty(body, "innerHTML", {
+      configurable: true,
+      get() {
+        return descriptor.get!.call(this);
+      },
+      set(value: string) {
+        bodyWrites += 1;
         descriptor.set!.call(this, value);
       },
     });
@@ -1497,9 +1663,137 @@ describe("VersoOverlay focus, scroll, and shortcuts", () => {
     row.click();
 
     expect(setItemSpy).toHaveBeenCalledTimes(1);
-    expect(innerHtmlWrites).toBe(1);
+    expect(panelWrites).toBe(0);
+    expect(bodyWrites).toBe(1);
     expect(root.querySelector("[data-detail]")).toBeTruthy();
     expect(root.activeElement?.hasAttribute("data-detail")).toBe(true);
+  });
+
+  it("keeps persistent drawer header elements and valid dialog ARIA references across view transitions", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: false });
+    const dialog = root.querySelector<HTMLElement>('ui-drawer-content[role="dialog"]')!;
+    const title = root.querySelector<HTMLElement>("ui-drawer-title")!;
+    const description = root.querySelector<HTMLElement>("ui-drawer-description")!;
+    const helpBtn = root.querySelector<HTMLButtonElement>('header.top [data-do="help"]')!;
+    const closeEl = root.querySelector<HTMLElement>("header.top ui-drawer-close")!;
+
+    const expectValidDialogAria = (expectedSummary: string) => {
+      expect(dialog.getAttribute("aria-labelledby")).toBe(title.id);
+      expect(dialog.getAttribute("aria-describedby")).toBe(description.id);
+      expect(dialog.hasAttribute("aria-label")).toBe(false);
+      expect(title.id).toBeTruthy();
+      expect(description.id).toBeTruthy();
+      expect(root.querySelector("ui-drawer-title")).toBe(title);
+      expect(root.querySelector("ui-drawer-description")).toBe(description);
+      expect(root.querySelector('header.top [data-do="help"]')).toBe(helpBtn);
+      expect(root.querySelector("header.top ui-drawer-close")).toBe(closeEl);
+      expect(title.textContent).toBe(MANIFEST.title);
+      expect(description.textContent).toContain(expectedSummary);
+    };
+
+    // Initial mount (list view)
+    expectValidDialogAria("0 of 2 checked");
+
+    // Navigate to detail view
+    root.querySelector<HTMLButtonElement>('[data-row="0"]')!.click();
+    expectValidDialogAria("0 of 2 checked");
+
+    // Open help view
+    helpBtn.click();
+    expect(helpBtn.getAttribute("aria-pressed")).toBe("true");
+    expectValidDialogAria("0 of 2 checked");
+
+    // Toggle single-key shortcuts inside help view
+    root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')!.click();
+    expectValidDialogAria("0 of 2 checked");
+    root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]')!.click();
+    expectValidDialogAria("0 of 2 checked");
+
+    // Close help -> detail view, vote Pass -> advances to check 2 with updated summary
+    helpBtn.click();
+    expect(helpBtn.getAttribute("aria-pressed")).toBe("false");
+    root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]')!.click();
+    expectValidDialogAria("1 of 2 checked");
+
+    // Return to list view
+    root.querySelector<HTMLButtonElement>('[data-do="back"]')!.click();
+    expectValidDialogAria("1 of 2 checked");
+  });
+
+  it("links Fail note validation error via aria-invalid and aria-describedby and clears it in place on non-whitespace input", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+
+    // Trigger Fail with an empty note
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+
+    const errorEl = root.querySelector<HTMLParagraphElement>("p#verso-note-error.error");
+    const textarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    expect(errorEl).not.toBeNull();
+    expect(errorEl?.getAttribute("role")).toBe("alert");
+    expect(textarea.getAttribute("aria-invalid")).toBe("true");
+    expect(textarea.getAttribute("aria-describedby")).toBe("verso-note-error");
+    expect(root.activeElement).toBe(textarea);
+
+    // Whitespace-only input keeps the validation error active
+    textarea.value = "   ";
+    textarea.setSelectionRange(3, 3);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector("#verso-note-error")).not.toBeNull();
+    expect(textarea.getAttribute("aria-invalid")).toBe("true");
+    expect(textarea.getAttribute("aria-describedby")).toBe("verso-note-error");
+
+    // Non-whitespace input clears the error in place without replacing textarea or losing focus/caret
+    textarea.value = "Button broke";
+    textarea.setSelectionRange(6, 6);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector("textarea[data-note]")).toBe(textarea);
+    expect(root.activeElement).toBe(textarea);
+    expect(textarea.selectionStart).toBe(6);
+    expect(textarea.selectionEnd).toBe(6);
+    expect(root.querySelector("#verso-note-error")).toBeNull();
+    expect(textarea.hasAttribute("aria-invalid")).toBe(false);
+    expect(textarea.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("clears note validation error when navigating to another check or submitting a valid vote", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+
+    // Trigger note error then navigate to next check
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+    expect(root.querySelector("#verso-note-error")).not.toBeNull();
+    expect(root.querySelector("textarea[data-note]")?.getAttribute("aria-invalid")).toBe("true");
+
+    root.querySelector<HTMLButtonElement>('[data-do="back"]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-do="go:1"]')!.click();
+    expect(root.querySelector("#verso-note-error")).toBeNull();
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-invalid")).toBe(false);
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-describedby")).toBe(false);
+
+    // Trigger note error on last item then submit a valid Pass vote
+    root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+    expect(root.querySelector("#verso-note-error")).not.toBeNull();
+    root.querySelector<HTMLButtonElement>('[data-do="vote:pass"]')!.click();
+    expect(root.querySelector("#verso-note-error")).toBeNull();
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-invalid")).toBe(false);
+    expect(root.querySelector("textarea[data-note]")?.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("renders command failures as alerts without marking textarea[data-note] invalid", async () => {
+    const { root } = await mountOverlay({ folded: false, current: 0, detail: true });
+    fetchMock.mockImplementationOnce(async () =>
+      jsonResponse({ code: 1, stdout: "", stderr: "command exited with 1" }),
+    );
+
+    root.querySelector<HTMLButtonElement>('[data-do="action:ping"]')!.click();
+    await flushMicrotasks();
+
+    const errorEl = root.querySelector<HTMLParagraphElement>("p.error[role='alert']");
+    const textarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    expect(errorEl).not.toBeNull();
+    expect(errorEl?.id).toBe("");
+    expect(errorEl?.textContent).toContain("ping failed:");
+    expect(textarea.hasAttribute("aria-invalid")).toBe(false);
+    expect(textarea.hasAttribute("aria-describedby")).toBe(false);
   });
 });
 
@@ -1797,5 +2091,768 @@ describe("incremental evidence polling", () => {
       server.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  const multiSourceManifest = {
+    version: 1,
+    id: "multi-v1",
+    title: "Multi-source v1",
+    repo: "Owner/app",
+    app: "http://127.0.0.1:3000",
+    evidence: {
+      webhooks: { file: "webhooks.log", match: "webhook (?<id>\\S+)", label: "Webhooks" },
+      orders: { file: "orders.log", match: "order (?<id>\\S+)", label: "Orders" },
+      emails: { file: "emails.log", match: "email (?<id>\\S+)", label: "Emails" },
+    },
+    items: [
+      {
+        id: "checkout.webhook.redelivery",
+        title: "Webhook redelivery is idempotent",
+        tags: ["money"],
+        steps: ["Trigger redelivery"],
+        expect: "Single order",
+        evidence: ["webhooks", "orders", "emails"],
+        actions: [],
+      },
+      {
+        id: "orders.list.empty",
+        title: "Empty order list",
+        tags: [],
+        steps: ["Open orders"],
+        expect: "Empty state",
+        evidence: [],
+        actions: [],
+      },
+    ],
+  };
+
+  async function mountMultiSourceOverlay(offsets: Record<string, number>) {
+    setAppUrl();
+    localStorage.setItem(
+      "verso:multi-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets,
+        current: 0,
+        detail: true,
+      }),
+    );
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      connectedCallback: () => Promise<void>;
+      disconnectedCallback: () => void;
+      refreshEvidence: () => Promise<void>;
+      markEvidence: () => Promise<void>;
+      go: (index: number, focus?: boolean) => void;
+    };
+    el.setAttribute("server", "http://127.0.0.1:4870");
+    mounted.push(el);
+    await el.connectedCallback();
+    return el;
+  }
+
+  it("fetches multiple evidence sources concurrently on refreshEvidence and renders once without persisting", async () => {
+    const requested: string[] = [];
+    let phase: "mount" | "poll" | "next" = "mount";
+    const pending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (phase === "mount") {
+          return jsonResponse({ offset: 10, entries: [], reset: false });
+        }
+        if (phase === "poll") {
+          if (url.includes("/evidence/webhooks?")) return pending.webhooks.promise;
+          if (url.includes("/evidence/orders?")) return pending.orders.promise;
+          if (url.includes("/evidence/emails?")) return pending.emails.promise;
+        }
+        return jsonResponse({ offset: 99, entries: [], reset: false });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
+    const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+    let renderWrites = 0;
+    if (descriptor?.set) {
+      Object.defineProperty(panel, "innerHTML", {
+        configurable: true,
+        get: () => descriptor.get?.call(panel) ?? "",
+        set(value: string) {
+          renderWrites++;
+          descriptor.set?.call(panel, value);
+        },
+      });
+    }
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+
+    phase = "poll";
+    requested.length = 0;
+    const pollPromise = el.refreshEvidence();
+
+    // All 3 source polls are dispatched concurrently before any response resolves
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=10",
+      "http://127.0.0.1:4870/evidence/orders?offset=10",
+      "http://127.0.0.1:4870/evidence/emails?offset=10",
+    ]);
+
+    // Resolve out of order
+    pending.emails.resolve(
+      jsonResponse({ offset: 35, entries: [{ text: "email e1", groups: { id: "e1" } }], reset: false }),
+    );
+    pending.webhooks.resolve(
+      jsonResponse({ offset: 15, entries: [{ text: "webhook w1", groups: { id: "w1" } }], reset: false }),
+    );
+    pending.orders.resolve(
+      jsonResponse({ offset: 25, entries: [{ text: "order o1", groups: { id: "o1" } }], reset: false }),
+    );
+    await pollPromise;
+
+    expect(renderWrites).toBe(1);
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(evidenceItems(el)).toEqual(["w1", "o1", "e1"]);
+
+    // Subsequent poll uses all three updated in-memory cursors concurrently
+    phase = "next";
+    requested.length = 0;
+    await el.refreshEvidence();
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=15",
+      "http://127.0.0.1:4870/evidence/orders?offset=25",
+      "http://127.0.0.1:4870/evidence/emails?offset=35",
+    ]);
+  });
+
+  it("fetches all evidence sources concurrently on markEvidence and persists once", async () => {
+    const requested: string[] = [];
+    const pending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (url.endsWith("/evidence/webhooks")) return pending.webhooks.promise;
+        if (url.endsWith("/evidence/orders")) return pending.orders.promise;
+        if (url.endsWith("/evidence/emails")) return pending.emails.promise;
+        return jsonResponse({ offset: 10, entries: [], reset: false });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+    requested.length = 0;
+    const markPromise = el.markEvidence();
+
+    // All 3 mark requests are in-flight before any response resolves
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks",
+      "http://127.0.0.1:4870/evidence/orders",
+      "http://127.0.0.1:4870/evidence/emails",
+    ]);
+
+    pending.orders.resolve(jsonResponse({ offset: 200 }));
+    pending.emails.resolve(jsonResponse({ offset: 300 }));
+    pending.webhooks.resolve(jsonResponse({ offset: 100 }));
+    await markPromise;
+
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(localStorage.getItem("verso:multi-v1") ?? "{}");
+    expect(saved.offsets).toEqual({
+      "checkout.webhook.redelivery:webhooks": 100,
+      "checkout.webhook.redelivery:orders": 200,
+      "checkout.webhook.redelivery:emails": 300,
+    });
+  });
+
+  it("pre-checks missing saved offsets before polling so partial cold offsets delegate to markEvidence without wasted fetches", async () => {
+    const requested: string[] = [];
+    const pending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (url.endsWith("/evidence/webhooks")) return pending.webhooks.promise;
+        if (url.endsWith("/evidence/orders")) return pending.orders.promise;
+        if (url.endsWith("/evidence/emails")) return pending.emails.promise;
+        return jsonResponse({ offset: 500, entries: [], reset: false });
+      }),
+    );
+
+    setAppUrl();
+    // Only the first source has a saved offset; the remaining sources are cold
+    localStorage.setItem(
+      "verso:multi-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.webhook.redelivery:webhooks": 10 },
+        current: 0,
+        detail: true,
+      }),
+    );
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      connectedCallback: () => Promise<void>;
+      disconnectedCallback: () => void;
+      refreshEvidence: () => Promise<void>;
+    };
+    el.setAttribute("server", "http://127.0.0.1:4870");
+    mounted.push(el);
+
+    const connectPromise = el.connectedCallback();
+    await flushMicrotasks();
+
+    // Zero ?offset= poll requests were issued; markEvidence fetched all 3 concurrently
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/manifest.json",
+      "http://127.0.0.1:4870/evidence/webhooks",
+      "http://127.0.0.1:4870/evidence/orders",
+      "http://127.0.0.1:4870/evidence/emails",
+    ]);
+
+    pending.webhooks.resolve(jsonResponse({ offset: 111 }));
+    pending.orders.resolve(jsonResponse({ offset: 222 }));
+    pending.emails.resolve(jsonResponse({ offset: 333 }));
+    await connectPromise;
+
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(localStorage.getItem("verso:multi-v1") ?? "{}");
+    expect(saved.offsets).toEqual({
+      "checkout.webhook.redelivery:webhooks": 111,
+      "checkout.webhook.redelivery:orders": 222,
+      "checkout.webhook.redelivery:emails": 333,
+    });
+
+    // Next refresh polls all 3 sources concurrently from the newly marked offsets
+    requested.length = 0;
+    await el.refreshEvidence();
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=111",
+      "http://127.0.0.1:4870/evidence/orders?offset=222",
+      "http://127.0.0.1:4870/evidence/emails?offset=333",
+    ]);
+  });
+
+  it("discards stale multi-source refreshEvidence and markEvidence responses when switching items mid-flight", async () => {
+    let phase: "mount" | "slowPoll" | "slowMark" | "after" = "mount";
+    const pollPending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+    const markPending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+    const requested: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (phase === "mount") return jsonResponse({ offset: 10, entries: [], reset: false });
+        if (phase === "slowPoll") {
+          if (url.includes("/evidence/webhooks?")) return pollPending.webhooks.promise;
+          if (url.includes("/evidence/orders?")) return pollPending.orders.promise;
+          if (url.includes("/evidence/emails?")) return pollPending.emails.promise;
+        }
+        if (phase === "slowMark") {
+          if (url.endsWith("/evidence/webhooks")) return markPending.webhooks.promise;
+          if (url.endsWith("/evidence/orders")) return markPending.orders.promise;
+          if (url.endsWith("/evidence/emails")) return markPending.emails.promise;
+        }
+        return jsonResponse({ offset: 10, entries: [], reset: false });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    // Mid-flight refreshEvidence cancelled by switching to item 1
+    phase = "slowPoll";
+    const slowPoll = el.refreshEvidence();
+    pollPending.webhooks.resolve(
+      jsonResponse({ offset: 40, entries: [{ text: "webhook stale", groups: { id: "stale-w" } }], reset: false }),
+    );
+    el.go(1);
+    pollPending.orders.resolve(
+      jsonResponse({ offset: 50, entries: [{ text: "order stale", groups: { id: "stale-o" } }], reset: false }),
+    );
+    pollPending.emails.resolve(
+      jsonResponse({ offset: 60, entries: [{ text: "email stale", groups: { id: "stale-e" } }], reset: false }),
+    );
+    await slowPoll;
+
+    // Return to item 0 -> cursors were cleared, so it replays from saved offsets (10, 20, 30)
+    phase = "after";
+    requested.length = 0;
+    el.go(0);
+    await flushMicrotasks();
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=10",
+      "http://127.0.0.1:4870/evidence/orders?offset=20",
+      "http://127.0.0.1:4870/evidence/emails?offset=30",
+    ]);
+
+    // Mid-flight markEvidence cancelled by switching to item 1 must not mutate offsets or persist
+    phase = "slowMark";
+    const slowMark = el.markEvidence();
+    el.go(1);
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+    markPending.webhooks.resolve(jsonResponse({ offset: 901 }));
+    markPending.orders.resolve(jsonResponse({ offset: 902 }));
+    markPending.emails.resolve(jsonResponse({ offset: 903 }));
+    await slowMark;
+
+    expect(setItemSpy).not.toHaveBeenCalled();
+    const saved = JSON.parse(localStorage.getItem("verso:multi-v1") ?? "{}");
+    expect(saved.offsets).toEqual({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+  });
+
+  it("propagates fetch errors from Promise.all and resets refreshingGen for subsequent polls", async () => {
+    let failOnce = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (failOnce && url.includes("/evidence/orders?")) {
+          throw new Error("network down");
+        }
+        return jsonResponse({
+          offset: 42,
+          entries: [{ text: `entry from ${url}`, groups: { id: url.split("/evidence/")[1]?.split("?")[0] ?? "" } }],
+          reset: false,
+        });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    failOnce = true;
+    await expect(el.refreshEvidence()).resolves.toBe(false);
+    expect(el.shadowRoot?.querySelector(".evidence-error")?.textContent).toContain("network down");
+
+    // Subsequent poll is not blocked by a stuck refreshingGen
+    failOnce = false;
+    await expect(el.refreshEvidence()).resolves.toBe(true);
+    expect(evidenceItems(el)).toEqual(["webhooks", "webhooks", "orders", "orders", "emails", "emails"]);
+  });
+});
+
+describe("VersoOverlay drafts, setup state, and compact completion banner", () => {
+  const SERVER = "http://127.0.0.1:4173";
+  let manifest: Manifest;
+  let runResponse: {
+    code: number;
+    stdout: string;
+    stderr: string;
+    json?: { vars?: Record<string, string>; start?: string };
+  };
+  let assignSpy: ReturnType<typeof vi.fn<(url: string | URL) => void>>;
+
+  function makeDraftManifest(): Manifest {
+    return {
+      version: 1,
+      id: "example-v1",
+      title: "Example shop v1",
+      repo: "owner/shop",
+      app: "http://127.0.0.1:3000",
+      cwd: ".",
+      evidence: {
+        orders: {
+          label: "Orders the shop placed",
+          file: "shop.log",
+          match: "order placed: (?<order>\\d+) total=(?<total>\\S+)",
+        },
+      },
+      items: [
+        {
+          id: "checkout.coupon.applied",
+          hash: "h1",
+          title: "A coupon lowers the order total once",
+          pr: 1,
+          tags: ["money"],
+          setup: { id: "setup", label: "Create a cart with one item", run: "echo ok" },
+          steps: ["Open {{cart}}."],
+          expect: "Total is {{total}}.",
+          evidence: ["orders"],
+          actions: [],
+        },
+        {
+          id: "orders.list.empty-state",
+          hash: "h2",
+          title: "The order list explains an empty state",
+          tags: [],
+          start: "/orders?status=refunded",
+          steps: ["Open {{start}}."],
+          expect: "Shows empty state.",
+          evidence: [],
+          actions: [],
+        },
+      ],
+    };
+  }
+
+  async function flush() {
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  beforeEach(() => {
+    manifest = makeDraftManifest();
+    runResponse = { code: 0, stdout: "", stderr: "" };
+    localStorage.clear();
+    document.body.innerHTML = "";
+    (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL("http://127.0.0.1:3000/");
+    createMediaController({ wide: true, coarse: false });
+    assignSpy = vi.fn<(url: string | URL) => void>();
+    vi.spyOn(window.location, "assign").mockImplementation(assignSpy);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifest);
+        if (url.includes("/evidence/")) {
+          const [, query] = url.split("?");
+          if (query?.includes("offset=")) return jsonResponse({ offset: 0, entries: [], reset: false });
+          return jsonResponse({ offset: 0 });
+        }
+        if (url.includes("/run/")) return jsonResponse(runResponse);
+        if (url.endsWith("/results")) return jsonResponse({ file: "results/example.md" });
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    if (!("showPopover" in HTMLElement.prototype)) {
+      Object.defineProperty(HTMLElement.prototype, "showPopover", { configurable: true, value: () => {} });
+      Object.defineProperty(HTMLElement.prototype, "hidePopover", { configurable: true, value: () => {} });
+    }
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function mountDraftOverlay(): Promise<VersoOverlay> {
+    const el = document.createElement("verso-overlay") as VersoOverlay;
+    el.setAttribute("server", SERVER);
+    document.body.append(el);
+    await flush();
+    return el;
+  }
+
+  it("renders a compact completion banner in detail view when all checks are voted", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {
+          "checkout.coupon.applied": { vote: "pass", hash: "h1", at: "2026-12-16T12:00:00Z" },
+          "orders.list.empty-state": { vote: "pass", hash: "h2", at: "2026-12-16T12:00:00Z" },
+        },
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot!;
+    const banner = root.querySelector(".detail .finished.compact");
+    expect(banner?.className).toBe("finished compact pass");
+    expect(banner?.querySelector("strong")?.textContent).toBe("Ready to release");
+    expect(banner?.querySelector('[data-do="save"]')).not.toBeNull();
+
+    // Blocking skip shows release blocked in compact detail banner too
+    root.querySelector<HTMLButtonElement>('[data-do="vote:skip"]')!.click();
+    await flush();
+
+    const blockedBanner = root.querySelector(".detail .finished.compact");
+    expect(blockedBanner?.className).toBe("finished compact fail");
+    expect(blockedBanner?.querySelector("strong")?.textContent).toBe("Release blocked: 1 blocking skip");
+  });
+
+  it("persists draft notes across navigate reloads and clears them when emptied or voted", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: { "checkout.coupon.applied": { start: "/cart/42", cart: "/cart/42", coupon: "WELCOME10" } },
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const first = await mountDraftOverlay();
+    const firstRoot = first.shadowRoot!;
+    const textarea = firstRoot.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    textarea.value = "Coupon applied twice";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const savedAfterInput = JSON.parse(localStorage.getItem("verso:example-v1")!);
+    expect(savedAfterInput.drafts["checkout.coupon.applied"]).toBe("Coupon applied twice");
+
+    textarea.value = "Coupon applied twice on refresh";
+    firstRoot.querySelector<HTMLAnchorElement>('a[data-nav][href="/cart/42"]')!.click();
+    expect(assignSpy).toHaveBeenCalledWith("/cart/42");
+
+    const savedAfterNav = JSON.parse(localStorage.getItem("verso:example-v1")!);
+    expect(savedAfterNav.drafts["checkout.coupon.applied"]).toBe("Coupon applied twice on refresh");
+
+    first.remove();
+    const second = await mountDraftOverlay();
+    const secondRoot = second.shadowRoot!;
+    const restored = secondRoot.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    expect(restored.value).toBe("Coupon applied twice on refresh");
+
+    restored.value = "";
+    restored.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(JSON.parse(localStorage.getItem("verso:example-v1")!).drafts["checkout.coupon.applied"]).toBeUndefined();
+
+    restored.value = "Total did not discount";
+    restored.dispatchEvent(new Event("input", { bubbles: true }));
+    secondRoot.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')!.click();
+    await flush();
+
+    const savedAfterVote = JSON.parse(localStorage.getItem("verso:example-v1")!);
+    expect(savedAfterVote.drafts["checkout.coupon.applied"]).toBeUndefined();
+    expect(savedAfterVote.records["checkout.coupon.applied"].note).toBe("Total did not discount");
+  });
+
+  it("tracks setup completion without vars.start, falls back to Ready copy, and never reads vars.brand", async () => {
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    runResponse = { code: 0, stdout: "", stderr: "", json: { vars: { coupon: "WELCOME10", total: "9.00" } } };
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot!;
+
+    expect(root.querySelector(".start")?.classList.contains("ready")).toBe(false);
+    root.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')!.click();
+    await flush();
+
+    expect(root.querySelector(".start")?.classList.contains("ready")).toBe(true);
+    expect(root.querySelector(".start-title")?.textContent).toBe("Start state ready");
+    expect(root.querySelector(".start-sub")?.textContent).toBe("coupon: WELCOME10 · total: 9.00");
+    expect(root.querySelector(".start a[data-nav]")).toBeNull();
+    expect(root.querySelector('[data-do="setup:setup"]')?.textContent).toContain("Recreate");
+    expect(JSON.parse(localStorage.getItem("verso:example-v1")!).setupDone["checkout.coupon.applied"]).toBe(true);
+
+    runResponse = { code: 0, stdout: "", stderr: "" };
+    root.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')!.click();
+    await flush();
+
+    expect(root.querySelector(".start")?.classList.contains("ready")).toBe(true);
+    expect(root.querySelector(".start-sub")?.textContent).toBe("Ready");
+    expect(root.querySelector(".start a[data-nav]")).toBeNull();
+
+    runResponse = {
+      code: 0,
+      stdout: "",
+      stderr: "",
+      json: { start: "/cart/42", vars: { brand: "SecretBrand", coupon: "WELCOME10" } },
+    };
+    root.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')!.click();
+    await flush();
+
+    expect(root.querySelector(".start-sub")?.textContent).toBe("/cart/42");
+    expect(root.querySelector(".start-sub")?.textContent).not.toContain("SecretBrand");
+    expect(root.querySelector('.start a[data-nav][href="/cart/42"]')).not.toBeNull();
+  });
+
+  it("resolves static start URLs in steps and expectations instead of rendering <mark>{{start}}</mark>", async () => {
+    manifest.items[1] = {
+      ...manifest.items[1],
+      expect: "Visiting {{start}} shows empty state.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: {},
+        current: 1,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    expect(root?.querySelector(".steps mark")).toBeNull();
+    expect(root?.querySelector(".expect mark")).toBeNull();
+
+    const stepLink = root?.querySelector<HTMLAnchorElement>('.steps a[data-nav][href="/orders?status=refunded"]');
+    expect(stepLink?.textContent).toBe("/orders?status=refunded");
+    const expectLink = root?.querySelector<HTMLAnchorElement>('.expect a[data-nav][href="/orders?status=refunded"]');
+    expect(expectLink?.textContent).toBe("/orders?status=refunded");
+
+    stepLink?.click();
+    expect(assignSpy).toHaveBeenCalledWith("/orders?status=refunded");
+  });
+
+  it("shows the setup card Open button and resolves {{start}} when an item has static start and setup without start output", async () => {
+    manifest.items[0] = {
+      ...manifest.items[0],
+      start: "/orders?status=refunded",
+      steps: ["Open {{start}}.", "Apply {{coupon}}."],
+      expect: "Page {{start}} shows total {{total}}.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    // Before setup runs: setupReady stays false, Open button points to static start, {{start}} resolves
+    expect(root?.querySelector(".start")?.classList.contains("ready")).toBe(false);
+    expect(root?.querySelector(".start-title")?.textContent).toBe("Needs a start state");
+    expect(root?.querySelector(".start-sub")?.textContent).toBe("Create a cart with one item");
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.expect a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+
+    // After setup runs without start output: setupReady becomes true, static start still powers Open and {{start}}
+    runResponse = { code: 0, stdout: "", stderr: "", json: { vars: { coupon: "WELCOME10", total: "9.00" } } };
+    root?.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')?.click();
+    await flush();
+
+    expect(root?.querySelector(".start")?.classList.contains("ready")).toBe(true);
+    expect(root?.querySelector(".start-sub")?.textContent).toBe("coupon: WELCOME10 · total: 9.00");
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.expect a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+  });
+
+  it("overrides static item.start with dynamic vars.start from setup output in steps, expectations, and Open button", async () => {
+    manifest.items[0] = {
+      ...manifest.items[0],
+      start: "/orders?status=refunded",
+      steps: ["Open {{start}}."],
+      expect: "Loaded {{start}}.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/orders?status=refunded"]')).not.toBeNull();
+
+    runResponse = { code: 0, stdout: "", stderr: "", json: { start: "/cart/42" } };
+    root?.querySelector<HTMLButtonElement>('[data-do="setup:setup"]')?.click();
+    await flush();
+
+    expect(root?.querySelector('.start a[data-nav][href="/cart/42"]')).not.toBeNull();
+    expect(root?.querySelector('.start a[data-nav][href="/orders?status=refunded"]')).toBeNull();
+    expect(root?.querySelector('.steps a[data-nav][href="/cart/42"]')).not.toBeNull();
+    expect(root?.querySelector('.expect a[data-nav][href="/cart/42"]')).not.toBeNull();
+  });
+
+  it("does not render Open link or clickable <a> for unsafe static start URLs", async () => {
+    manifest.items[0] = {
+      ...manifest.items[0],
+      start: "//evil.example/phish",
+      steps: ["Open {{start}}."],
+      expect: "Loaded {{start}}.",
+    };
+    localStorage.setItem(
+      "verso:example-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.coupon.applied:orders": 0 },
+        current: 0,
+        detail: true,
+      }),
+    );
+
+    const el = await mountDraftOverlay();
+    const root = el.shadowRoot;
+    expect(root).not.toBeNull();
+
+    expect(root?.querySelector(".start a[data-nav]")).toBeNull();
+    expect(root?.querySelector(".steps a[data-nav]")).toBeNull();
+    expect(root?.querySelector(".expect a[data-nav]")).toBeNull();
+    expect(root?.querySelector(".steps code")?.textContent).toBe("//evil.example/phish");
   });
 });

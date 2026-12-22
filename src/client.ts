@@ -123,10 +123,21 @@ export function createClient(
           error: formatHttpError(res.status, res.statusText, res.payload, res.rawText),
         };
       }
-      if (!isRecord(res.payload) || typeof res.payload.offset !== "number" || !Array.isArray(res.payload.entries)) {
+      if (
+        !isRecord(res.payload) ||
+        typeof res.payload.offset !== "number" ||
+        (res.payload.entries !== undefined ? !Array.isArray(res.payload.entries) : offset !== undefined)
+      ) {
         return { ok: false, status: res.status, error: "Invalid evidence response from companion server" };
       }
-      return { ok: true, data: res.payload as unknown as EvidenceResponse };
+      return {
+        ok: true,
+        data: {
+          offset: res.payload.offset,
+          entries: (res.payload.entries as EvidenceEntry[] | undefined) ?? [],
+          ...(typeof res.payload.reset === "boolean" ? { reset: res.payload.reset } : {}),
+        },
+      };
     },
 
     async runCommand(itemId: string, commandId: string): Promise<ClientResult<CommandResult>> {
