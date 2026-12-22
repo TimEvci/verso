@@ -2505,3 +2505,262 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     expect(root?.querySelector(".steps code")?.textContent).toBe("//evil.example/phish");
   });
 });
+
+describe("visibility-gated evidence polling", () => {
+  const SERVER = "http://127.0.0.1:4870";
+  const mounted: Array<{ disconnectedCallback: () => void }> = [];
+
+  function setDocumentHidden(hidden: boolean) {
+    Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+    Object.defineProperty(document, "visibilityState", {
+      value: hidden ? "hidden" : "visible",
+      configurable: true,
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    setDocumentHidden(false);
+    HTMLElement.prototype.showPopover = () => {};
+    HTMLElement.prototype.hidePopover = () => {};
+    Element.prototype.getAnimations = () => [];
+    (window as unknown as { happyDOM?: { setURL(url: string): void } }).happyDOM?.setURL("http://127.0.0.1:3000/");
+    localStorage.clear();
+    document.body.innerHTML = "";
+  });
+
+  afterEach(() => {
+    while (mounted.length) mounted.pop()?.disconnectedCallback();
+    document.body.innerHTML = "";
+    localStorage.clear();
+    setDocumentHidden(false);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  async function mountGatedOverlay(options: {
+    folded?: boolean;
+    detail?: boolean;
+    current?: number;
+    hidden?: boolean;
+    onEvidence?: (url: string, callIndex: number) => { offset: number; entries: unknown[]; reset?: boolean };
+  }) {
+    setDocumentHidden(options.hidden ?? false);
+    localStorage.setItem(
+      "verso:app-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "invoices.recipients.send:emails": 10 },
+        current: options.current ?? 0,
+        folded: options.folded ?? false,
+        detail: options.detail ?? false,
+      }),
+    );
+
+    const evidenceUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(manifestFixture);
+        if (url.includes("/evidence/")) {
+          evidenceUrls.push(url);
+          const payload = options.onEvidence
+            ? options.onEvidence(url, evidenceUrls.length)
+            : { offset: 10, entries: [], reset: false };
+          return jsonResponse(payload);
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      connectedCallback: () => Promise<void>;
+      disconnectedCallback: () => void;
+      refreshEvidence: () => Promise<void>;
+      setOpen: (open: boolean) => void;
+      showDetail: (detail: boolean) => void;
+      go: (index: number, focus?: boolean, detail?: boolean) => void;
+      navigate: (href: string) => void;
+    };
+    el.setAttribute("server", SERVER);
+    mounted.push(el);
+    document.body.append(el);
+    await flushMicrotasks();
+    return { el, root: el.shadowRoot as ShadowRoot, evidenceUrls };
+  }
+
+  it("issues zero evidence requests over 10s when mounted folded, in list view, or in a hidden tab", async () => {
+    for (const config of [
+      { folded: true, detail: true, hidden: false },
+      { folded: false, detail: false, hidden: false },
+      { folded: false, detail: true, hidden: true },
+    ]) {
+      const { el, evidenceUrls } = await mountGatedOverlay(config);
+      expect(evidenceUrls).toHaveLength(0);
+
+      await el.refreshEvidence();
+      expect(evidenceUrls).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(evidenceUrls).toHaveLength(0);
+
+      el.disconnectedCallback();
+      mounted.pop();
+    }
+  });
+
+  it("pauses on fold, resumes on unfold via setOpen and openchange, and fetches missed entries from saved cursor", async () => {
+    let batch = 0;
+    const { el, root, evidenceUrls } = await mountGatedOverlay({
+      folded: true,
+      detail: true,
+      onEvidence: () => {
+        batch++;
+        if (batch === 1) {
+          return {
+            offset: 40,
+            entries: [{ text: "Sending Email to: first@example.com", groups: { to: "first@example.com" } }],
+            reset: false,
+          };
+        }
+        if (batch === 2) {
+          return {
+            offset: 80,
+            entries: [{ text: "Sending Email to: second@example.com", groups: { to: "second@example.com" } }],
+            reset: false,
+          };
+        }
+        return { offset: 80, entries: [], reset: false };
+      },
+    });
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(evidenceUrls).toHaveLength(0);
+
+    // Unfold via setOpen -> 1 immediate refresh + 2s interval
+    el.setOpen(true);
+    await flushMicrotasks();
+    expect(evidenceUrls).toEqual([`${SERVER}/evidence/emails?offset=10`]);
+    expect(root.querySelector("[data-evidence]")?.textContent).toContain("first@example.com");
+
+    // Fold via drawer openchange -> stops polling immediately
+    const drawer = root.querySelector("ui-drawer") as HTMLElement;
+    drawer.dispatchEvent(new CustomEvent("openchange", { detail: { value: false } }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(evidenceUrls).toHaveLength(1);
+
+    // Unfold via drawer openchange -> immediate refresh from cursor 40 + resumes 2s polling
+    drawer.dispatchEvent(new CustomEvent("openchange", { detail: { value: true } }));
+    await flushMicrotasks();
+    expect(evidenceUrls).toHaveLength(2);
+    expect(evidenceUrls[1]).toBe(`${SERVER}/evidence/emails?offset=40`);
+    expect(root.querySelector("[data-evidence]")?.textContent).toContain("second@example.com");
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(evidenceUrls).toHaveLength(4);
+  });
+
+  it("pauses when tab hides and immediately refreshes when tab becomes visible again", async () => {
+    const { evidenceUrls } = await mountGatedOverlay({ folded: false, detail: true });
+    expect(evidenceUrls).toHaveLength(1);
+
+    setDocumentHidden(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(evidenceUrls).toHaveLength(1);
+
+    setDocumentHidden(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flushMicrotasks();
+    expect(evidenceUrls).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(evidenceUrls).toHaveLength(3);
+  });
+
+  it("pauses in list view, help view, and items without evidence, and resumes on return", async () => {
+    const { el, root, evidenceUrls } = await mountGatedOverlay({ folded: false, detail: false });
+    expect(evidenceUrls).toHaveLength(0);
+
+    // Open detail view -> immediate refresh + starts polling
+    el.showDetail(true);
+    await flushMicrotasks();
+    expect(evidenceUrls).toHaveLength(1);
+
+    // Open Help -> pauses polling
+    root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(evidenceUrls).toHaveLength(1);
+
+    // Close Help via Escape -> immediate refresh + resumes polling
+    const helpSection = root.querySelector<HTMLElement>("[data-help]")!;
+    pressKey(helpSection, "Escape", { code: "Escape" });
+    await flushMicrotasks();
+    expect(evidenceUrls).toHaveLength(2);
+
+    // Switch to item without evidence -> pauses polling
+    el.go(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(evidenceUrls).toHaveLength(2);
+
+    // Return to item with evidence -> immediate refresh + resumes polling
+    el.go(0);
+    await flushMicrotasks();
+    expect(evidenceUrls).toHaveLength(3);
+
+    // Back to list view -> pauses polling
+    el.showDetail(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(evidenceUrls).toHaveLength(3);
+  });
+
+  it("starts polling when vote('fail') without a note opens detail view from list view", async () => {
+    const { root, evidenceUrls } = await mountGatedOverlay({ folded: false, detail: false });
+    expect(evidenceUrls).toHaveLength(0);
+
+    const drawer = root.querySelector("ui-drawer") as (HTMLElement & { open: boolean }) | null;
+    if (drawer) drawer.open = true;
+    const row = root.querySelector<HTMLButtonElement>('[data-row="0"]')!;
+    row.focus();
+    pressKey(row, "f");
+    await flushMicrotasks();
+
+    expect(root.querySelector("[data-detail]")).not.toBeNull();
+    expect(evidenceUrls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(evidenceUrls).toHaveLength(2);
+  });
+
+  it("cancels polling on navigate() and removes timer and visibilitychange listener on disconnect", async () => {
+    const assignSpy = vi.spyOn(window.location, "assign").mockImplementation(() => {});
+    const { el, evidenceUrls } = await mountGatedOverlay({ folded: false, detail: true });
+    expect(evidenceUrls).toHaveLength(1);
+
+    // navigate() folds and immediately cancels polling
+    el.navigate("/orders/42");
+    expect(assignSpy).toHaveBeenCalledWith("/orders/42");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(evidenceUrls).toHaveLength(1);
+
+    // Unfold so polling is active again, then disconnect
+    el.setOpen(true);
+    await flushMicrotasks();
+    expect(evidenceUrls).toHaveLength(2);
+
+    el.disconnectedCallback();
+    mounted.pop();
+
+    // Timer is cleared and visibilitychange listener is removed
+    await vi.advanceTimersByTimeAsync(10_000);
+    setDocumentHidden(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    setDocumentHidden(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flushMicrotasks();
+    expect(evidenceUrls).toHaveLength(2);
+  });
+});
