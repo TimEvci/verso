@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { findCommand, ManifestError, parseManifest } from "../src/manifest";
+import { checkEvidenceRegexSafety } from "../src/regex";
 import { hash, raw } from "./fixtures";
+
+const supportsInlineModifiers = (() => {
+  const probe = "(?i:a)";
+  try {
+    new RegExp(probe);
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 type RawItem = (typeof raw.items)[number] & { start?: string };
 type RawManifest = Omit<typeof raw, "items"> & { items: RawItem[] };
@@ -67,6 +78,36 @@ describe("parseManifest", () => {
       /unsafe regular expression/,
     ],
     [
+      "alternation-wrapped adjacent overlapping unbounded quantifiers",
+      (m: RawManifest) => (m.evidence.emails.match = "(a+|b)(a+|c)(a+|d)(a+|e)$"),
+      /unsafe regular expression/,
+    ],
+    [
+      "optional-prefixed adjacent overlapping unbounded quantifiers",
+      (m: RawManifest) => (m.evidence.emails.match = "(?:x?a+)(?:y?a+)"),
+      /unsafe regular expression/,
+    ],
+    [
+      "nullable-separated overlapping unbounded quantifiers (trailing star)",
+      (m: RawManifest) => (m.evidence.emails.match = "a+b*b+"),
+      /unsafe regular expression/,
+    ],
+    [
+      "nullable-separated overlapping unbounded quantifiers (bridged by star)",
+      (m: RawManifest) => (m.evidence.emails.match = "a+b*a+"),
+      /unsafe regular expression/,
+    ],
+    [
+      "optional-wrapped adjacent overlapping unbounded quantifiers",
+      (m: RawManifest) => (m.evidence.emails.match = "(a+|b)?(a+|c)"),
+      /unsafe regular expression/,
+    ],
+    [
+      "an inline modifier regular expression",
+      (m: RawManifest) => (m.evidence.emails.match = "(?i:(a|A)+)$"),
+      supportsInlineModifiers ? /unsafe regular expression/ : /regular expression/,
+    ],
+    [
       "an overly long regular expression",
       (m: RawManifest) => (m.evidence.emails.match = "a".repeat(513)),
       /maximum length/,
@@ -130,11 +171,22 @@ describe("parseManifest", () => {
     expect(parseManifest(withOrigin, hash).items[1]?.start).toBe("http://127.0.0.1:3000/orders/42");
   });
 
+  it("rejects inline modifier groups during AST safety analysis", () => {
+    for (const pattern of ["(?i:(a|A)+)$", "(?-i:a+)", "(?s:.+)"]) {
+      const result = checkEvidenceRegexSafety(pattern);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toMatch(/unsafe regular expression.*inline modifiers/);
+      }
+    }
+  });
+
   it("accepts safe evidence regular expressions including disjoint alternations and quantifiers", () => {
     for (const pattern of [
       "order placed: (?<order>\\d+) total=(?<total>\\S+)",
       "webhook (?<event>payment\\.[a-z_]+) for order (?<order>\\d+)",
       "(?:foo|bar)+ \\S+\\s+\\S+",
+      "(a+b)(a+c)",
       "a".repeat(512),
     ]) {
       const valid = structuredClone(raw);
