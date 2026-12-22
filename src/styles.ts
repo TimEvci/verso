@@ -254,6 +254,9 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 
 .dock { flex-shrink: 0; border-top: 1px solid var(--border); padding: 10px 12px 12px; display: grid; gap: 8px; background: var(--bg); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 .error { margin: 0; color: var(--fail); font-size: 12px; }
+.note { display: grid; gap: 4px; }
+.note-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; line-height: 1.3; color: var(--text-2); font-weight: 500; }
+.note-hint { color: var(--text-3); font-weight: 400; }
 .note textarea {
   width: 100%; min-height: 32px; max-height: 96px; resize: none; field-sizing: content; padding: 6px 10px;
   border: 1px solid var(--control-edge); border-radius: 6px; background: var(--bg-2); color: var(--text);
