@@ -17,9 +17,9 @@ export const overlayCss = `
   --control-shadow: 0 1px 0 rgb(0 0 0 / .04), 0 1px 2px rgb(0 0 0 / .06);
   --focus: #4a4e57;
   --soft: #eff0f2;
-  --pass: #2f9e6a;
+  --pass: #218758;
   --fail: #c23834;
-  --skip: #8b93a1;
+  --skip: #6b7382;
   --ring-track: #e6e8ec;
   --on-status: #ffffff;
   --shadow: 0 0 0 1px rgb(0 0 0 / .04), 0 8px 24px rgb(0 0 0 / .10), 0 2px 6px rgb(0 0 0 / .06);
@@ -295,7 +295,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 }
 .switch[aria-checked="true"] { background: var(--pass); border-color: var(--pass); }
 .switch-thumb {
-  display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--control);
+  display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--control-strong);
   box-shadow: 0 1px 2px rgb(0 0 0 / .2); transition: transform .15s ease;
 }
 .switch[aria-checked="true"] .switch-thumb { transform: translateX(14px); background: var(--on-status); }
