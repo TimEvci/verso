@@ -191,6 +191,42 @@ describe("keyboard shortcuts", () => {
     expect(keyAction(key("Escape"), { ...help, inOverlay: false })).toBeUndefined();
   });
 
+  it("in detail, ignores ArrowDown and ArrowUp so native scrolling works, while keeping other shortcuts active", () => {
+    const detail: KeyContext = { ...panel, inDetail: true };
+    expect(keyAction(key("ArrowDown"), detail)).toBeUndefined();
+    expect(keyAction(key("ArrowUp"), detail)).toBeUndefined();
+    expect(keyAction(key("ArrowDown"), { ...detail, singleKeyShortcuts: false })).toBeUndefined();
+    expect(keyAction(key("ArrowUp"), { ...detail, singleKeyShortcuts: false })).toBeUndefined();
+    expect(keyAction(key("ArrowDown"), { ...detail, singleKeyShortcuts: true })).toBeUndefined();
+    expect(keyAction(key("ArrowUp"), { ...detail, singleKeyShortcuts: true })).toBeUndefined();
+
+    // Non-vertical shortcuts stay active in detail view.
+    expect(keyAction(key("Escape"), detail)).toEqual({ type: "close" });
+    expect(keyAction(key("Escape"), { ...detail, singleKeyShortcuts: false })).toEqual({ type: "close" });
+    expect(keyAction(key("j"), detail)).toEqual({ type: "next" });
+    expect(keyAction(key("k"), detail)).toEqual({ type: "prev" });
+    expect(keyAction(key("p"), detail)).toEqual({ type: "vote", vote: "pass" });
+    expect(keyAction(key("f"), detail)).toEqual({ type: "vote", vote: "fail" });
+    expect(keyAction(key("s"), detail)).toEqual({ type: "vote", vote: "skip" });
+    expect(keyAction(key("r"), detail)).toEqual({ type: "setup" });
+    expect(keyAction(key("a"), detail)).toEqual({ type: "action" });
+    expect(keyAction(key("o"), detail)).toEqual({ type: "open" });
+    expect(keyAction(key("c"), detail)).toEqual({ type: "copy" });
+    expect(keyAction(key("e"), detail)).toEqual({ type: "save" });
+    expect(keyAction(key("2"), detail)).toEqual({ type: "jump", index: 1 });
+    expect(keyAction(key("?"), detail)).toEqual({ type: "help" });
+
+    // Precedence with inNote and inHelp remains unchanged.
+    expect(keyAction(key("Escape"), { ...detail, inNote: true })).toEqual({ type: "leaveNote" });
+    expect(keyAction(key("p"), { ...detail, inNote: true })).toBeUndefined();
+    expect(keyAction(key("j"), { ...detail, inHelp: true })).toBeUndefined();
+    expect(keyAction(key("Escape"), { ...detail, inHelp: true })).toEqual({ type: "close" });
+
+    // List-view vertical arrow navigation stays intact when not in detail view.
+    expect(keyAction(key("ArrowDown"), { ...panel, inDetail: false, inList: true })).toEqual({ type: "next" });
+    expect(keyAction(key("ArrowUp"), { ...panel, inDetail: false, inList: true })).toEqual({ type: "prev" });
+  });
+
   it("Enter opens the selected check in list view without hijacking other controls", () => {
     const enter = key("Enter", { code: "Enter" });
     expect(keyAction(enter, { ...panel, inList: true })).toEqual({ type: "details" });

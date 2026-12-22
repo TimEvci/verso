@@ -900,6 +900,95 @@ describe("the overlay", () => {
     expect(root.activeElement).toBe(root.querySelector("[data-detail]"));
   });
 
+  it("renders detail as a tabbable region, allows native arrow scrolling, preserves focus and scroll on re-render, and keeps j/k and Escape working", async () => {
+    const overlay = await mountHelpOverlay();
+    const root = overlay.shadowRoot as ShadowRoot;
+
+    root.querySelector<HTMLButtonElement>('[data-row="0"]')!.click();
+    const detail = root.querySelector<HTMLElement>("section.detail[data-detail]");
+    expect(detail).toBeTruthy();
+    expect(detail?.getAttribute("tabindex")).toBe("0");
+    expect(detail?.getAttribute("aria-label")).toBe(raw.items[0]?.title);
+    expect(root.activeElement).toBe(detail);
+
+    const arrowDown = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      code: "ArrowDown",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    detail!.dispatchEvent(arrowDown);
+    expect(arrowDown.defaultPrevented).toBe(false);
+    expect(root.querySelector(".back")?.textContent).toContain("1 of 2");
+
+    const arrowUp = new KeyboardEvent("keydown", {
+      key: "ArrowUp",
+      code: "ArrowUp",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    detail!.dispatchEvent(arrowUp);
+    expect(arrowUp.defaultPrevented).toBe(false);
+    expect(root.querySelector(".back")?.textContent).toContain("1 of 2");
+
+    // Background re-render keeps focus on [data-detail] and preserves scrollTop.
+    detail!.scrollTop = 42;
+    (overlay as unknown as { render(): void }).render();
+    const rerendered = root.querySelector<HTMLElement>("section.detail[data-detail]");
+    expect(root.activeElement).toBe(rerendered);
+    expect(rerendered?.scrollTop).toBe(42);
+
+    // j and k still switch checks while in detail view.
+    const nextEvent = new KeyboardEvent("keydown", {
+      key: "j",
+      code: "KeyJ",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    rerendered!.dispatchEvent(nextEvent);
+    expect(nextEvent.defaultPrevented).toBe(true);
+    expect(root.querySelector(".back")?.textContent).toContain("2 of 2");
+
+    const prevEvent = new KeyboardEvent("keydown", {
+      key: "k",
+      code: "KeyK",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    root.querySelector("section.detail[data-detail]")!.dispatchEvent(prevEvent);
+    expect(prevEvent.defaultPrevented).toBe(true);
+    expect(root.querySelector(".back")?.textContent).toContain("1 of 2");
+
+    // Escape returns to the list view and focuses the current row.
+    const escapeEvent = new KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    root.querySelector("section.detail[data-detail]")!.dispatchEvent(escapeEvent);
+    expect(escapeEvent.defaultPrevented).toBe(true);
+    expect(root.querySelector("section.detail")).toBeNull();
+    expect(root.activeElement).toBe(root.querySelector('[data-row="0"]'));
+
+    // List-view ArrowDown still moves selection.
+    const listArrowDown = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      code: "ArrowDown",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    root.querySelector('[data-row="0"]')!.dispatchEvent(listArrowDown);
+    expect(listArrowDown.defaultPrevented).toBe(true);
+    expect(root.activeElement).toBe(root.querySelector('[data-row="1"]'));
+  });
+
   it("renders blocked fail status across banner, launcher, header, segments, and rows when a money item is skipped", async () => {
     let records = castVote({}, money, "skip", undefined, now);
     records = castVote(records, plain, "pass", undefined, now);

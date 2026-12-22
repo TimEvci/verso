@@ -429,6 +429,7 @@ export class VersoOverlay extends HTMLElement {
       inOverlay,
       inNote,
       inList,
+      inDetail: this.saved.detail,
       onControl,
       inHelp: this.help,
       singleKeyShortcuts: this.prefs.singleKeyShortcuts,
@@ -989,7 +990,7 @@ export class VersoOverlay extends HTMLElement {
       </footer>
       ${this.output ? `<p class="toast list-toast" role="status">${escapeHtml(this.output)}</p>` : ""}`;
 
-    const detailView = `<section class="detail" data-detail tabindex="-1" aria-label="${escapeHtml(item.title)}">
+    const detailView = `<section class="detail" data-detail tabindex="0" aria-label="${escapeHtml(item.title)}">
         ${finishedCompact}
         <div class="meta">
           <button class="back" data-do="back" aria-keyshortcuts="Escape">${ICONS.back}${this.saved.current + 1} of ${manifest.items.length}<span class="sr"> Back to all checks</span></button>

@@ -32,6 +32,7 @@ export interface KeyContext {
   inNote: boolean;
   singleKeyShortcuts?: boolean;
   inHelp?: boolean;
+  inDetail?: boolean;
   inList?: boolean;
   onControl?: boolean;
 }
@@ -141,6 +142,7 @@ export function keyAction(input: KeyInput, context: KeyContext): KeyAction | und
   }
   if (input.key === "Enter") return context.inList && !context.onControl ? { type: "details" } : undefined;
   const lowered = input.key.toLowerCase();
+  if (context.inDetail && (lowered === "arrowdown" || lowered === "arrowup")) return undefined;
   if (SPECIAL_KEYS[lowered]) return SPECIAL_KEYS[lowered];
   if (context.singleKeyShortcuts === false) return undefined;
   if (/^[1-9]$/.test(input.key)) return { type: "jump", index: Number(input.key) - 1 };
