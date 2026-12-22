@@ -99,8 +99,10 @@ kbd + kbd { margin-left: 3px; }
   border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); box-shadow: var(--shadow);
   font-size: 12px; font-weight: 600; transition: opacity .15s ease, transform .15s ease;
 }
-.launcher:focus-visible .launcher-label { opacity: 1; transform: translate(0, -50%); }
-@media (hover: hover) { .launcher:hover .launcher-label { opacity: 1; transform: translate(0, -50%); } }
+.launcher-label::after { content: ""; position: absolute; left: 100%; top: 0; bottom: 0; width: 10px; }
+.launcher:not([data-tooltip-dismissed]):focus-visible .launcher-label { opacity: 1; transform: translate(0, -50%); pointer-events: auto; }
+@media (hover: hover) { .launcher:not([data-tooltip-dismissed]):hover .launcher-label { opacity: 1; transform: translate(0, -50%); pointer-events: auto; } }
+.launcher[data-tooltip-dismissed] .launcher-label { opacity: 0; pointer-events: none; }
 @media (hover: none) { .launcher:hover { padding-right: 8px; } }
 
 [data-slot="drawer-content"].side {

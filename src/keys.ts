@@ -15,7 +15,8 @@ export type KeyAction =
   | { type: "save" }
   | { type: "help" }
   | { type: "submitNote" }
-  | { type: "leaveNote" };
+  | { type: "leaveNote" }
+  | { type: "dismissTooltip" };
 
 export interface KeyInput {
   key: string;
@@ -34,6 +35,7 @@ export interface KeyContext {
   inHelp?: boolean;
   inList?: boolean;
   onControl?: boolean;
+  launcherTooltipVisible?: boolean;
 }
 
 export interface ShortcutEnv {
@@ -127,7 +129,12 @@ const LETTERS: { [key: string]: KeyAction } = {
 export function keyAction(input: KeyInput, context: KeyContext): KeyAction | undefined {
   const command = input.metaKey || input.ctrlKey;
   if (input.altKey && !command && input.code === "KeyV") return { type: "toggle" };
-  if (!context.open) return undefined;
+  if (!context.open) {
+    if (context.launcherTooltipVisible && input.key === "Escape" && !command && !input.altKey && !input.shiftKey) {
+      return { type: "dismissTooltip" };
+    }
+    return undefined;
+  }
   if (context.inNote) {
     if (input.key === "Escape") return { type: "leaveNote" };
     if (command && input.key === "Enter") return { type: "submitNote" };

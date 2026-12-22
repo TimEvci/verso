@@ -86,6 +86,14 @@ type ViewMode = "help" | "detail" | "list";
 
 const escapeAttr = (value: string) => value.replace(/["\\]/g, "\\$&");
 
+function safeMatches(el: Element, selector: string): boolean {
+  try {
+    return el.matches(selector);
+  } catch {
+    return false;
+  }
+}
+
 function entriesEqual(a: EvidenceEntry[], b: EvidenceEntry[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -227,6 +235,9 @@ export class VersoOverlay extends HTMLElement {
   private shellWide?: boolean;
   private connectGen = 0;
   private focusFrame = 0;
+  private launcherHovered = false;
+  private launcherFocused = false;
+  private launcherTooltipDismissed = false;
   private lastView?: { itemId: string; mode: ViewMode };
   private root = this.attachShadow({ mode: "open" });
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
@@ -326,6 +337,29 @@ export class VersoOverlay extends HTMLElement {
     return Boolean(this.drawer?.open);
   }
 
+  private get launcherTooltipVisible(): boolean {
+    if (this.isOpen || this.launcherTooltipDismissed) return false;
+    const launcher = this.root.querySelector<HTMLElement>("[data-launcher]");
+    if (!launcher) return false;
+    const hovered = !this.coarse && (this.launcherHovered || safeMatches(launcher, ":hover"));
+    const focused = this.launcherFocused || safeMatches(launcher, ":focus-visible");
+    return hovered || focused;
+  }
+
+  private dismissLauncherTooltip() {
+    this.launcherTooltipDismissed = true;
+    this.root.querySelector<HTMLElement>("[data-launcher]")?.setAttribute("data-tooltip-dismissed", "");
+  }
+
+  private clearLauncherTooltipDismissed(clearInteraction = false) {
+    this.launcherTooltipDismissed = false;
+    if (clearInteraction) {
+      this.launcherHovered = false;
+      this.launcherFocused = false;
+    }
+    this.root.querySelector<HTMLElement>("[data-launcher]")?.removeAttribute("data-tooltip-dismissed");
+  }
+
   private schedulePanelFocus() {
     if (this.focusFrame) cancelAnimationFrame(this.focusFrame);
     this.focusFrame = requestAnimationFrame(() => {
@@ -337,6 +371,7 @@ export class VersoOverlay extends HTMLElement {
   private setOpen(open: boolean) {
     const drawer = this.drawer;
     if (!drawer) return;
+    this.clearLauncherTooltipDismissed(true);
     drawer.open = open;
     this.saved.folded = !open;
     this.persist();
@@ -432,6 +467,7 @@ export class VersoOverlay extends HTMLElement {
       onControl,
       inHelp: this.help,
       singleKeyShortcuts: this.prefs.singleKeyShortcuts,
+      launcherTooltipVisible: this.launcherTooltipVisible,
     });
     if (!action) return;
     event.preventDefault();
@@ -486,6 +522,8 @@ export class VersoOverlay extends HTMLElement {
         this.help = !this.help;
         this.render();
         return this.focusCurrentRow();
+      case "dismissTooltip":
+        return this.dismissLauncherTooltip();
     }
   }
 
@@ -788,8 +826,27 @@ export class VersoOverlay extends HTMLElement {
       </ui-drawer>`;
     this.root.append(template.content);
     const drawer = this.drawer as HTMLElement;
+    const launcher = this.root.querySelector<HTMLElement>("[data-launcher]");
+    this.clearLauncherTooltipDismissed(true);
+    if (launcher) {
+      launcher.addEventListener("mouseenter", () => {
+        if (!this.coarse) this.launcherHovered = true;
+      });
+      launcher.addEventListener("mouseleave", () => {
+        this.launcherHovered = false;
+        this.clearLauncherTooltipDismissed();
+      });
+      launcher.addEventListener("focus", () => {
+        this.launcherFocused = true;
+      });
+      launcher.addEventListener("blur", () => {
+        this.launcherFocused = false;
+        this.clearLauncherTooltipDismissed();
+      });
+    }
     drawer.addEventListener("openchange", (event) => {
       const open = (event as CustomEvent<{ value: boolean }>).detail.value;
+      this.clearLauncherTooltipDismissed(true);
       this.saved.folded = !open;
       this.persist();
       if (open) this.schedulePanelFocus();
@@ -832,7 +889,7 @@ export class VersoOverlay extends HTMLElement {
     const allDone = done === summary.total;
     const blocked = summary.status === "fail";
     launcher.className = `launcher ${summary.status}${allDone ? " done" : ""}`;
-    launcher.title = env.coarse ? "Verso checklist" : `Verso checklist (${toggleShortcut.text})`;
+    launcher.toggleAttribute("data-tooltip-dismissed", this.launcherTooltipDismissed);
     launcher.innerHTML = `<span class="ring" style="background: ${ringGradient(summary)}"><span class="ring-core">${
       allDone ? (blocked ? ICONS.fail : ICONS.pass) : ICONS.mark
     }</span></span><span class="launcher-count">${done}<span>/${summary.total}</span><span class="sr"> checked</span></span><span class="launcher-label">Verso<span class="sr"> checklist</span>${

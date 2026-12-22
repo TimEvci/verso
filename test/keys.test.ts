@@ -25,6 +25,59 @@ describe("keyboard shortcuts", () => {
 
   it("does nothing while Verso is closed", () => {
     expect(keyAction(key("p"), { open: false, inOverlay: false, inNote: false })).toBeUndefined();
+    expect(
+      keyAction(key("Escape", { code: "Escape" }), { open: false, inOverlay: false, inNote: false }),
+    ).toBeUndefined();
+    expect(
+      keyAction(key("Escape", { code: "Escape" }), {
+        open: false,
+        inOverlay: false,
+        inNote: false,
+        launcherTooltipVisible: false,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("dismisses a visible launcher tooltip on unmodified Escape while closed", () => {
+    const esc = key("Escape", { code: "Escape" });
+    expect(keyAction(esc, { open: false, inOverlay: false, inNote: false, launcherTooltipVisible: true })).toEqual({
+      type: "dismissTooltip",
+    });
+    expect(keyAction(esc, { open: false, inOverlay: true, inNote: false, launcherTooltipVisible: true })).toEqual({
+      type: "dismissTooltip",
+    });
+    expect(
+      keyAction(key("Escape", { code: "Escape", ctrlKey: true }), {
+        open: false,
+        inOverlay: false,
+        inNote: false,
+        launcherTooltipVisible: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      keyAction(key("Escape", { code: "Escape", metaKey: true }), {
+        open: false,
+        inOverlay: false,
+        inNote: false,
+        launcherTooltipVisible: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      keyAction(key("Escape", { code: "Escape", altKey: true }), {
+        open: false,
+        inOverlay: false,
+        inNote: false,
+        launcherTooltipVisible: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      keyAction(key("Escape", { code: "Escape", shiftKey: true }), {
+        open: false,
+        inOverlay: false,
+        inNote: false,
+        launcherTooltipVisible: true,
+      }),
+    ).toBeUndefined();
   });
 
   it("never takes letters typed in the app", () => {
