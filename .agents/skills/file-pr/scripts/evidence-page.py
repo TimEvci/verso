@@ -12,6 +12,7 @@ out-2.html, and so on. Prints each page path with its size.
 """
 
 import base64
+import html
 import io
 import sys
 from pathlib import Path
@@ -47,13 +48,15 @@ def media(path: Path, caption: str) -> str:
     buffer = io.BytesIO()
     image.save(buffer, "JPEG", quality=72)
     data = base64.b64encode(buffer.getvalue()).decode()
-    return f'<img alt="{caption}" src="data:image/jpeg;base64,{data}">'
+    escaped_caption = html.escape(caption, quote=True)
+    return f'<img alt="{escaped_caption}" src="data:image/jpeg;base64,{data}">'
 
 
 def figure(caption: str, paths: list[Path]) -> str:
     items = "".join(media(path, caption) for path in paths)
     body = items if len(paths) == 1 else f'<div class="row">{items}</div>'
-    return f"<figure><figcaption>{caption}</figcaption>{body}</figure>"
+    escaped_caption = html.escape(caption, quote=True)
+    return f"<figure><figcaption>{escaped_caption}</figcaption>{body}</figure>"
 
 
 def page(figures: list[str]) -> str:
