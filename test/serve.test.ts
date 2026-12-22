@@ -14,6 +14,7 @@ import {
   isAllowedHost,
   MAX_EVIDENCE_LINE_LENGTH,
   MAX_RESULTS_BYTES,
+  parseRequestUrl,
   readEvidence,
   resolveResultsFile,
 } from "../src/serve";
@@ -397,6 +398,29 @@ describe("the Verso companion server", () => {
     }
   });
 
+  it("rejects malformed and protocol-relative request URLs with 400 without crashing", async () => {
+    const validHost = `127.0.0.1:${port}`;
+    for (const reqPath of ["//[::1", "//example.com/manifest.json", "/\\example.com/manifest.json"]) {
+      const res = await sendRaw(reqPath, { host: validHost });
+      expect(res.status).toBe(400);
+      expect(JSON.parse(res.body)).toEqual({ error: "Invalid request URL" });
+    }
+    const followUp = await sendRaw("/manifest.json", { host: validHost });
+    expect(followUp.status).toBe(200);
+  });
+
+  it("catches unexpected request handler errors and returns 500 without crashing", async () => {
+    const statSpy = vi.mocked(fsPromises.stat);
+    statSpy.mockRejectedValueOnce(new Error("unexpected stat failure"));
+
+    const errRes = await fetch(`${base}/evidence/emails?offset=0`);
+    expect(errRes.status).toBe(500);
+    expect(await errRes.json()).toEqual({ error: "unexpected stat failure" });
+
+    const followUp = await fetch(`${base}/manifest.json`);
+    expect(followUp.status).toBe(200);
+  });
+
   it("never writes results outside resultsDir when a manifest has a traversal id", async () => {
     const isolated = mkdtempSync(path.join(tmpdir(), "verso-traversal-"));
     const resultsDir = path.join(isolated, "results");
@@ -514,6 +538,31 @@ describe("isAllowedHost", () => {
       ":4870",
     ]) {
       expect(isAllowedHost(host)).toBe(false);
+    }
+  });
+});
+
+describe("parseRequestUrl", () => {
+  it("accepts origin-form request targets and defaults undefined to /", () => {
+    expect(parseRequestUrl(undefined)?.pathname).toBe("/");
+    expect(parseRequestUrl("/")?.pathname).toBe("/");
+    expect(parseRequestUrl("/manifest.json")?.pathname).toBe("/manifest.json");
+    const evidenceUrl = parseRequestUrl("/evidence/emails?offset=42");
+    expect(evidenceUrl?.pathname).toBe("/evidence/emails");
+    expect(evidenceUrl?.searchParams.get("offset")).toBe("42");
+  });
+
+  it("rejects malformed and non-origin-form request targets", () => {
+    for (const rawUrl of [
+      "//[::1",
+      "//example.com/manifest.json",
+      "/\\example.com/manifest.json",
+      "/\t/example.com/manifest.json",
+      "http://example.com/manifest.json",
+      "*",
+      "",
+    ]) {
+      expect(parseRequestUrl(rawUrl)).toBeNull();
     }
   });
 });

@@ -21,6 +21,21 @@ export const MAX_RESULTS_BYTES = 1024 * 1024;
 export class PayloadTooLargeError extends Error {}
 
 const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const REQUEST_BASE = "http://verso.local";
+
+export function parseRequestUrl(rawUrl: string | undefined): URL | null {
+  const target = rawUrl ?? "/";
+  if (!target.startsWith("/") || target.startsWith("//") || target.startsWith("/\\")) {
+    return null;
+  }
+  try {
+    const parsed = new URL(target, REQUEST_BASE);
+    if (parsed.origin !== REQUEST_BASE) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 export function isAllowedHost(hostHeader: string | undefined): boolean {
   if (!hostHeader || /[\s@/?#\\]/.test(hostHeader)) return false;
@@ -472,7 +487,10 @@ export function createVersoServer({
         response.writeHead(status, { "content-type": type, ...cors });
         response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
       };
-      const url = new URL(request.url ?? "/", "http://verso.local");
+      const url = parseRequestUrl(request.url);
+      if (!url) {
+        return send(400, { error: "Invalid request URL" });
+      }
       if (request.method === "OPTIONS") {
         response.writeHead(204, { "content-type": "text/plain", "content-length": "0", ...cors });
         response.end();
@@ -554,7 +572,7 @@ export function createVersoServer({
     } catch (error) {
       if (response.destroyed || response.writableEnded) return;
       if (!response.headersSent) {
-        const message = error instanceof Error ? error.message : "Internal server error";
+        const message = error instanceof Error && error.message ? error.message : "Internal server error";
         response.writeHead(500, { "content-type": "application/json", ...corsHeaders });
         response.end(JSON.stringify({ error: message }));
       } else {
