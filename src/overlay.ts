@@ -921,6 +921,14 @@ export class VersoOverlay extends HTMLElement {
       ? `Shortcuts work while focus is in the panel. <span class="keys">${toggleShortcut.keys.map((key) => kbd(key)).join("")}</span> works everywhere.`
       : `Single-key shortcuts are off. Arrow keys, ${kbd(enterShortcut.text)}, ${kbd("Esc")}, <span class="keys">${submitShortcut.keys.map((key) => kbd(key)).join("")}</span>, and <span class="keys">${toggleShortcut.keys.map((key) => kbd(key)).join("")}</span> still work.`;
 
+    const singleKeySetting = `<div class="help-setting">
+        <div class="help-setting-text">
+          <span id="verso-single-keys-label" class="help-setting-title">Single-key shortcuts</span>
+          <span id="verso-single-keys-desc" class="help-setting-desc">Use single letters and numbers while focus is in the panel</span>
+        </div>
+        <button type="button" role="switch" class="switch" data-do="toggle-single-keys" aria-checked="${singleKeys}" aria-labelledby="verso-single-keys-label" aria-describedby="verso-single-keys-desc"><span class="switch-thumb" aria-hidden="true"></span></button>
+      </div>`;
+
     const helpView = env.coarse
       ? `<section class="help" data-help tabindex="0" aria-label="Touch guide">
           <h3>Reviewing on touch</h3>
@@ -931,16 +939,11 @@ export class VersoOverlay extends HTMLElement {
             <li><span>Skip a check</span><span class="hint">Skipping money or auth blocks release</span></li>
             <li><span>Export results</span><span class="hint">Tap Copy or Save at the bottom</span></li>
           </ul>
+          ${singleKeySetting}
           <p class="hint">Tap a check to inspect steps and evidence, then choose Pass, Fail, or Skip.</p>
         </section>`
       : `<section class="help" data-help tabindex="0" aria-label="Keyboard shortcuts">
-      <div class="help-setting">
-        <div class="help-setting-text">
-          <span id="verso-single-keys-label" class="help-setting-title">Single-key shortcuts</span>
-          <span id="verso-single-keys-desc" class="help-setting-desc">Use single letters and numbers while focus is in the panel</span>
-        </div>
-        <button type="button" role="switch" class="switch" data-do="toggle-single-keys" aria-checked="${singleKeys}" aria-labelledby="verso-single-keys-label" aria-describedby="verso-single-keys-desc"><span class="switch-thumb" aria-hidden="true"></span></button>
-      </div>
+      ${singleKeySetting}
       <h3>Keyboard</h3>
       <ul>${helpRows}</ul>
       <p class="hint">${helpHint}</p>

@@ -283,6 +283,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-2);
 }
+.help ul + .help-setting { margin-top: 12px; }
 .help-setting-text { display: grid; gap: 2px; min-width: 0; }
 .help-setting-title { font-weight: 500; font-size: 12.5px; color: var(--text); }
 .help-setting-desc { font-size: 11.5px; color: var(--text-3); line-height: 1.35; }
@@ -311,6 +312,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
   .btn, .vote, .icon { min-height: var(--target-min); }
   .btn, .vote { min-width: var(--target-min); }
   .icon { width: var(--target-min); min-width: var(--target-min); }
+  .switch::before { content: ""; position: absolute; top: 50%; left: 50%; width: var(--target-min); height: var(--target-min); transform: translate(-50%, -50%); }
   .back { padding: 0 12px 0 8px; }
   .link { padding: 0 10px; }
   .note textarea { min-height: var(--target-min); font-size: 16px; }

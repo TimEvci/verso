@@ -566,9 +566,88 @@ describe("the overlay", () => {
     expect(touch.root.activeElement).toBe(touchHelpEl);
     const touchHelp = touchHelpEl?.textContent ?? "";
     expect(touchHelp).toContain("Reviewing on touch");
+    expect(touchHelp).toContain("Single-key shortcuts");
     expect(touchHelp).not.toMatch(/[⌥⌘↵]/);
-    touch.root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
-    touch.root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+
+    // Single-key shortcuts switch is exposed in touch Help, persists, retains focus, and disables single-key shortcuts
+    const touchSwitch = touch.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]');
+    expect(touchSwitch).not.toBeNull();
+    expect(touchSwitch?.getAttribute("role")).toBe("switch");
+    expect(touchSwitch?.getAttribute("aria-checked")).toBe("true");
+    expect(touchSwitch?.getAttribute("aria-labelledby")).toBe("verso-single-keys-label");
+    expect(touchSwitch?.getAttribute("aria-describedby")).toBe("verso-single-keys-desc");
+
+    touchSwitch?.click();
+    const toggledTouchSwitch = touch.root.querySelector<HTMLButtonElement>('[data-do="toggle-single-keys"]');
+    expect(toggledTouchSwitch?.getAttribute("aria-checked")).toBe("false");
+    expect(localStorage.getItem(PREFS_KEY)).toBe(JSON.stringify({ singleKeyShortcuts: false }));
+    expect(touch.root.activeElement).toBe(toggledTouchSwitch);
+
+    // Dynamic pointer change preserves focus on the shared switch control
+    touch.media.coarse.setMatches(false);
+    expect(touch.root.activeElement).toBe(touch.root.querySelector('[data-do="toggle-single-keys"]'));
+    touch.media.coarse.setMatches(true);
+    expect(touch.root.activeElement).toBe(touch.root.querySelector('[data-do="toggle-single-keys"]'));
+
+    // With single-key shortcuts off, ? is ignored while Escape still closes Help
+    const ignoredQuestion = new KeyboardEvent("keydown", {
+      key: "?",
+      code: "Slash",
+      shiftKey: true,
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector("section.help[data-help]")?.dispatchEvent(ignoredQuestion);
+    expect(ignoredQuestion.defaultPrevented).toBe(false);
+    expect(touch.root.querySelector("section.help[data-help]")).not.toBeNull();
+
+    const closeTouchHelp = new KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector("section.help[data-help]")?.dispatchEvent(closeTouchHelp);
+    expect(closeTouchHelp.defaultPrevented).toBe(true);
+    expect(touch.root.querySelector("section.help[data-help]")).toBeNull();
+
+    // In list view, single-key "1" is ignored while Enter still opens the selected check
+    const ignoredDigit = new KeyboardEvent("keydown", {
+      key: "1",
+      code: "Digit1",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector('[data-row="0"]')?.dispatchEvent(ignoredDigit);
+    expect(ignoredDigit.defaultPrevented).toBe(false);
+    expect(touch.root.querySelector("[data-detail]")).toBeNull();
+
+    const openDetailEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector('[data-row="0"]')?.dispatchEvent(openDetailEnter);
+    expect(openDetailEnter.defaultPrevented).toBe(true);
+    expect(touch.root.querySelector("[data-detail]")).not.toBeNull();
+
+    // In detail view, single-key "p" is ignored
+    const ignoredPass = new KeyboardEvent("keydown", {
+      key: "p",
+      code: "KeyP",
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+    });
+    touch.root.querySelector("[data-detail]")?.dispatchEvent(ignoredPass);
+    expect(ignoredPass.defaultPrevented).toBe(false);
+    expect(touch.root.querySelector(".verdict")).toBeNull();
+
     touch.root.querySelector<HTMLButtonElement>('[data-do="vote:fail"]')?.click();
     expect(touch.root.querySelector(".error")?.textContent).toBe("Say what is wrong, then tap Fail.");
   });
