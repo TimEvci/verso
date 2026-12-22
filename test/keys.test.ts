@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { failNoteError, formatShortcut, isApplePlatform, type KeyContext, keyAction, shortcutsFor } from "../src/keys";
+import {
+  failNoteError,
+  formatShortcut,
+  isApplePlatform,
+  type KeyContext,
+  keyAction,
+  shortcutsFor,
+  skipNoteError,
+} from "../src/keys";
 
 const key = (
   key: string,
@@ -95,6 +103,21 @@ describe("keyboard shortcuts", () => {
     expect(failNoteError({ apple: false, coarse: false })).toBe("Say what is wrong, then press Ctrl+Enter or Fail.");
     expect(failNoteError({ apple: true, coarse: true })).toBe("Say what is wrong, then tap Fail.");
     expect(failNoteError({ apple: false, coarse: true })).toBe("Say what is wrong, then tap Fail.");
+  });
+
+  it("adapts blocking-skip validation copy to platform and pointer type", () => {
+    expect(skipNoteError({ apple: true, coarse: false })).toBe(
+      "Skipping this check blocks the release. Add a note, then press ⌘↵ or Skip.",
+    );
+    expect(skipNoteError({ apple: false, coarse: false })).toBe(
+      "Skipping this check blocks the release. Add a note, then press Ctrl+Enter or Skip.",
+    );
+    expect(skipNoteError({ apple: true, coarse: true })).toBe(
+      "Skipping this check blocks the release. Add a note, then tap Skip.",
+    );
+    expect(skipNoteError({ apple: false, coarse: true })).toBe(
+      "Skipping this check blocks the release. Add a note, then tap Skip.",
+    );
   });
 
   describe("when singleKeyShortcuts is false", () => {

@@ -100,6 +100,12 @@ export function failNoteError(env?: Partial<ShortcutEnv>): string {
   return `Say what is wrong, then press ${formatShortcut("submitNote", resolved).text} or Fail.`;
 }
 
+export function skipNoteError(env?: Partial<ShortcutEnv>): string {
+  const resolved = resolveEnv(env);
+  if (resolved.coarse) return "Skipping this check blocks the release. Add a note, then tap Skip.";
+  return `Skipping this check blocks the release. Add a note, then press ${formatShortcut("submitNote", resolved).text} or Skip.`;
+}
+
 export const SHORTCUTS: [keys: string[], label: string, singleKey?: boolean][] = shortcutsFor();
 
 const SPECIAL_KEYS: { [key: string]: KeyAction } = {

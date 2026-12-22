@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
+import { skipNoteError } from "../src/keys";
 import { type Manifest, parseManifest } from "../src/manifest";
 import {
   ago,
@@ -901,7 +902,7 @@ describe("the overlay", () => {
   });
 
   it("renders blocked fail status across banner, launcher, header, segments, and rows when a money item is skipped", async () => {
-    let records = castVote({}, money, "skip", undefined, now);
+    let records = castVote({}, money, "skip", "Stripe sandbox offline", now);
     records = castVote(records, plain, "pass", undefined, now);
     const el = await mountOverlay({ records });
     const root = el.shadowRoot as ShadowRoot;
@@ -927,11 +928,13 @@ describe("the overlay", () => {
     expect(blockedRow?.classList.contains("skip")).toBe(true);
     expect(blockedRow?.classList.contains("blocked")).toBe(true);
     expect(blockedRow?.querySelector(".status.skip.blocked")).not.toBeNull();
-    expect(blockedRow?.querySelector(".row-note")?.textContent).toBe("Skip blocks the release");
+    expect(blockedRow?.querySelector(".row-note")?.textContent).toBe(
+      "Skip blocks the release · Stripe sandbox offline",
+    );
   });
 
   it("renders blocking skip verdict banner and dedicated warning span in detail view", async () => {
-    const records = castVote({}, money, "skip", undefined, now);
+    const records = castVote({}, money, "skip", "Stripe sandbox offline", now);
     const el = await mountOverlay({ records, current: 0, detail: true });
     const root = el.shadowRoot as ShadowRoot;
 
@@ -939,6 +942,7 @@ describe("the overlay", () => {
     expect(verdict?.className).toBe("verdict skip blocked");
     expect(verdict?.querySelector(".status.skip.blocked")).not.toBeNull();
     expect(verdict?.textContent).toContain("This skip blocks the release.");
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.getAttribute("placeholder")).toBe("");
 
     const warn = root.querySelector(".dock .foot .foot-warn");
     expect(warn?.textContent).toBe("A skip here blocks the release");
@@ -951,12 +955,15 @@ describe("the overlay", () => {
     const root = el.shadowRoot as ShadowRoot;
 
     expect(root.querySelector(".verdict")?.className).toBe("verdict skip");
+    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.getAttribute("placeholder")).toBe(
+      "Note, needed to fail",
+    );
     expect(root.querySelector(".dock .foot .foot-warn")).toBeNull();
     expect(root.querySelector(".dock .foot .foot-hint")).not.toBeNull();
   });
 
   it("shows both failed and blocking skip counts in banner and header when both occur", async () => {
-    let records = castVote({}, money, "skip", undefined, now);
+    let records = castVote({}, money, "skip", "Stripe sandbox offline", now);
     records = castVote(records, plain, "fail", "payout missing", now);
     const el = await mountOverlay({ records });
     const root = el.shadowRoot as ShadowRoot;
@@ -974,10 +981,66 @@ describe("the overlay", () => {
     const finished = root.querySelector(".finished");
     expect(finished?.className).toBe("finished pass");
     expect(finished?.querySelector("strong")?.textContent).toBe("Ready to release");
+    expect(finished?.querySelector('[data-do="review-blockers"]')).toBeNull();
 
     const launcher = root.querySelector("[data-launcher]");
     expect(launcher?.className).toBe("launcher pass done");
     expect(launcher?.querySelector(".ring-core path")?.getAttribute("d")).toBe("M4.2 7.2l1.9 1.9 3.7-3.9");
+  });
+
+  it("requires a note to skip a blocking check, focuses the note field, and submits skip on Cmd+Enter", async () => {
+    const el = await mountOverlay({ records: {}, current: 0, detail: false });
+    document.body.append(el);
+    const root = el.shadowRoot as ShadowRoot;
+    const drawer = root.querySelector("ui-drawer") as HTMLElement & { open: boolean };
+    drawer.open = true;
+
+    const row = root.querySelector<HTMLButtonElement>('[data-row="0"]') as HTMLButtonElement;
+    row.focus();
+    pressKey(row, "s");
+
+    const note = root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
+    const error = root.querySelector<HTMLElement>(".error");
+    expect(root.querySelector("[data-detail]")).not.toBeNull();
+    expect(note).not.toBeNull();
+    expect(root.activeElement).toBe(note);
+    expect(note?.getAttribute("placeholder")).toBe("Note, needed to fail or skip");
+    expect(error?.textContent).toBe(skipNoteError());
+
+    (note as HTMLTextAreaElement).value = "Stripe sandbox offline";
+    note?.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    pressKey(note as HTMLTextAreaElement, "Enter", { code: "Enter", metaKey: true });
+
+    const saved = JSON.parse(localStorage.getItem(`verso:${manifest.id}`) ?? "{}");
+    expect(saved.records[money.id]?.vote).toBe("skip");
+    expect(saved.records[money.id]?.note).toBe("Stripe sandbox offline");
+  });
+
+  it("Review blockers opens the first blocking skip or failed item in detail view", async () => {
+    let records = castVote({}, money, "skip", "Stripe sandbox offline", now);
+    records = castVote(records, plain, "pass", undefined, now);
+    const el = await mountOverlay({ records, current: 1, detail: false });
+    const root = el.shadowRoot as ShadowRoot;
+
+    const reviewBtn = root.querySelector<HTMLButtonElement>('.finished [data-do="review-blockers"]');
+    expect(reviewBtn?.textContent).toBe("Review blockers");
+    expect(reviewBtn?.classList.contains("primary")).toBe(true);
+    expect(root.querySelector('.finished [data-do="save"]')?.classList.contains("primary")).toBe(false);
+
+    reviewBtn?.click();
+    expect(root.querySelector("[data-detail]")).not.toBeNull();
+    expect(root.querySelector(".item-title")?.textContent).toBe(money.title);
+  });
+
+  it("Review blockers opens the first failed item when it precedes a blocking skip", async () => {
+    let records = castVote({}, money, "pass", undefined, now);
+    records = castVote(records, plain, "fail", "payout missing", now);
+    const el = await mountOverlay({ records, current: 0, detail: false });
+    const root = el.shadowRoot as ShadowRoot;
+
+    root.querySelector<HTMLButtonElement>('.finished [data-do="review-blockers"]')?.click();
+    expect(root.querySelector("[data-detail]")).not.toBeNull();
+    expect(root.querySelector(".item-title")?.textContent).toBe(plain.title);
   });
 });
 
@@ -2263,6 +2326,8 @@ describe("VersoOverlay drafts, setup state, and compact completion banner", () =
     expect(banner?.querySelector('[data-do="save"]')).not.toBeNull();
 
     // Blocking skip shows release blocked in compact detail banner too
+    const note = root.querySelector<HTMLTextAreaElement>("textarea[data-note]")!;
+    note.value = "Stripe sandbox unavailable";
     root.querySelector<HTMLButtonElement>('[data-do="vote:skip"]')!.click();
     await flush();
 
