@@ -30,6 +30,20 @@ const relativeLuminance = (hex: string) => {
   return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
 };
 
+const rgbToHex = ([r, g, b]: [number, number, number]) =>
+  `#${[r, g, b].map((channel) => Math.round(channel).toString(16).padStart(2, "0")).join("")}`;
+
+const mixSrgb = (foreground: string, background: string, foregroundWeight: number) => {
+  const [fr, fg, fb] = hexToRgb(foreground);
+  const [br, bg, bb] = hexToRgb(background);
+  const bgWeight = 1 - foregroundWeight;
+  return rgbToHex([
+    fr * foregroundWeight + br * bgWeight,
+    fg * foregroundWeight + bg * bgWeight,
+    fb * foregroundWeight + bb * bgWeight,
+  ]);
+};
+
 const contrastRatio = (foreground: string, background: string) => {
   const l1 = relativeLuminance(foreground);
   const l2 = relativeLuminance(background);
@@ -90,7 +104,9 @@ describe("the overlay styles", () => {
     expect(coarse).toMatch(/\.row\s*\{[^}]*min-height:\s*var\(--target-min\)/);
     expect(coarse).toMatch(/\.btn,\s*\.vote,\s*\.icon\s*\{[^}]*min-height:\s*var\(--target-min\)/);
     expect(coarse).toMatch(/\.icon\s*\{[^}]*width:\s*var\(--target-min\)/);
+    expect(coarse).toMatch(/\.switch::before\s*\{[^}]*width:\s*var\(--target-min\)[^}]*height:\s*var\(--target-min\)/);
     expect(coarse).toMatch(/\.note textarea\s*\{[^}]*min-height:\s*var\(--target-min\)/);
+    expect(rule(".help ul + .help-setting")).toMatch(/margin-top:\s*12px/);
 
     for (const selector of [".back", ".pr", ".link", "ui-drawer-handle button"]) {
       const body = rule(selector);
@@ -188,5 +204,83 @@ describe("the overlay styles", () => {
     expect(rule(".sr")).toMatch(/clip:\s*rect\(0 0 0 0\)/);
     expect(rule(".note textarea")).toMatch(/border:\s*1px solid var\(--control-edge\)/);
     expect(rule(".note textarea:focus")).toMatch(/border-color:\s*var\(--control-strong\)/);
+  });
+
+  it("keeps --pass and --skip icons and chosen borders at or above 3:1 across surfaces and color-mix tints", () => {
+    const lightTokens = parseTokens(lightBlock);
+    const darkTokens = parseTokens(darkBlock);
+
+    expect(lightTokens["--pass"]).toBe("#218758");
+    expect(lightTokens["--skip"]).toBe("#6b7382");
+    expect(darkTokens["--pass"]).toBe("#4cb782");
+    expect(darkTokens["--skip"]).toBe("#8b93a1");
+
+    const surfaces = ["--bg", "--bg-2", "--bg-3", "--hover", "--control"] as const;
+    const statusTokens = ["--pass", "--skip"] as const;
+
+    for (const [theme, tokens] of [
+      ["light", lightTokens],
+      ["dark", darkTokens],
+    ] as const) {
+      const bg = tokens["--bg"] ?? "";
+      const control = tokens["--control"] ?? "";
+      for (const token of statusTokens) {
+        const fg = tokens[token] ?? "";
+        expect(fg, `${theme} ${token}`).toMatch(/^#[0-9a-f]{6}$/i);
+
+        for (const surface of surfaces) {
+          const surfaceColor = tokens[surface] ?? "";
+          expect(surfaceColor, `${theme} ${surface}`).toMatch(/^#[0-9a-f]{6}$/i);
+          expect(
+            contrastRatio(fg, surfaceColor),
+            `${theme} ${token} (${fg}) on ${surface} (${surfaceColor})`,
+          ).toBeGreaterThanOrEqual(3);
+        }
+
+        const verdictTint = mixSrgb(fg, bg, 0.08);
+        expect(
+          contrastRatio(fg, verdictTint),
+          `${theme} ${token} (${fg}) on 8% .verdict tint (${verdictTint})`,
+        ).toBeGreaterThanOrEqual(3);
+
+        const chosenVoteTint = mixSrgb(fg, control, 0.12);
+        expect(
+          contrastRatio(fg, chosenVoteTint),
+          `${theme} ${token} (${fg}) on 12% .vote.chosen tint (${chosenVoteTint})`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it("binds switch states to accessible tokens with at least 3:1 non-text contrast in light and dark modes", () => {
+    expect(rule(".switch")).toMatch(/background:\s*var\(--bg-3\)/);
+    expect(rule(".switch-thumb")).toMatch(/background:\s*var\(--control-strong\)/);
+    expect(rule('.switch[aria-checked="true"]')).toMatch(/background:\s*var\(--pass\)/);
+    expect(rule('.switch[aria-checked="true"] .switch-thumb')).toMatch(/background:\s*var\(--on-status\)/);
+
+    for (const [theme, block] of [
+      ["light", lightBlock],
+      ["dark", darkBlock],
+    ] as const) {
+      const tokens = parseTokens(block);
+      const controlStrong = tokens["--control-strong"] ?? "";
+      const bg3 = tokens["--bg-3"] ?? "";
+      const bg2 = tokens["--bg-2"] ?? "";
+      const pass = tokens["--pass"] ?? "";
+      const onStatus = tokens["--on-status"] ?? "";
+
+      expect(
+        contrastRatio(controlStrong, bg3),
+        `${theme} unchecked .switch-thumb (${controlStrong}) on .switch (${bg3})`,
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        contrastRatio(onStatus, pass),
+        `${theme} checked .switch-thumb (${onStatus}) on .switch[aria-checked="true"] (${pass})`,
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        contrastRatio(pass, bg2),
+        `${theme} checked .switch track (${pass}) on .help-setting (${bg2})`,
+      ).toBeGreaterThanOrEqual(3);
+    }
   });
 });
