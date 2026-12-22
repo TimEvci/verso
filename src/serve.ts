@@ -140,11 +140,22 @@ export interface EvidenceEntry {
   groups: Record<string, string>;
 }
 
+export function parseEvidenceOffset(raw: string | null): number | null {
+  if (raw === null) return -1;
+  if (!/^-?\d+$/.test(raw)) return null;
+  const offset = Number(raw);
+  if (!Number.isSafeInteger(offset)) return null;
+  return offset === 0 ? 0 : offset;
+}
+
 async function readEvidenceWithPattern(
   file: string,
   pattern: RegExp,
   offset: number,
 ): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new RangeError(`Invalid evidence offset: ${offset}`);
+  }
   const size = await fileSize(file);
   if (size === undefined) return { offset: 0, entries: [], reset: true };
   const reset = offset > size;
@@ -454,101 +465,115 @@ export function createVersoServer({
   }
 
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
-    if (!isAllowedHost(request.headers.host)) {
-      response.writeHead(403, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: "Forbidden host" }));
-      return;
-    }
-    const snapshot = await getManifestSnapshot();
-    if (!snapshot.ok) {
-      response.writeHead(500, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: snapshot.error }));
-      return;
-    }
-    const { manifest, appOrigin, cors, manifestJson, evidencePatterns } = snapshot;
-    const send = (status: number, payload: unknown, type = "application/json") => {
-      response.writeHead(status, { "content-type": type, ...cors });
-      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
-    };
-    const url = new URL(request.url ?? "/", "http://verso.local");
-    if (request.method === "OPTIONS") {
-      response.writeHead(204, { "content-type": "text/plain", "content-length": "0", ...cors });
-      response.end();
-      return;
-    }
-    if (request.method === "POST" && request.headers.origin !== appOrigin) {
-      return send(403, { error: `Only ${appOrigin} may run commands` });
-    }
-
-    if (request.method === "GET" && url.pathname === "/verso.js") {
-      const bundle = await getBundle();
-      if (bundle === null) return send(404, "Run npm run build first", "text/plain");
-      const headers: Record<string, string> = {
-        ...cors,
-        vary: "origin, accept-encoding",
-        "cache-control": "no-cache",
-        etag: bundle.etag,
+    let corsHeaders: Record<string, string> = {};
+    try {
+      if (!isAllowedHost(request.headers.host)) {
+        response.writeHead(403, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "Forbidden host" }));
+        return;
+      }
+      const snapshot = await getManifestSnapshot();
+      if (!snapshot.ok) {
+        response.writeHead(500, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: snapshot.error }));
+        return;
+      }
+      const { manifest, appOrigin, cors, manifestJson, evidencePatterns } = snapshot;
+      corsHeaders = cors;
+      const send = (status: number, payload: unknown, type = "application/json") => {
+        response.writeHead(status, { "content-type": type, ...cors });
+        response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
       };
-      if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
-        response.writeHead(304, headers);
+      const url = new URL(request.url ?? "/", "http://verso.local");
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, { "content-type": "text/plain", "content-length": "0", ...cors });
         response.end();
         return;
       }
-      const gzip = acceptsGzip(request.headers["accept-encoding"]);
-      const payload = gzip ? bundle.gzip : bundle.content;
-      headers["content-type"] = "text/javascript";
-      headers["content-length"] = String(payload.length);
-      if (gzip) headers["content-encoding"] = "gzip";
-      response.writeHead(200, headers);
-      response.end(payload);
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/manifest.json") {
-      response.writeHead(200, {
-        "content-type": "application/json",
-        "content-length": String(manifestJson.byteLength),
-        ...cors,
-      });
-      response.end(manifestJson);
-      return;
-    }
-    const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
-    if (request.method === "GET" && evidence) {
-      const source = manifest.evidence[evidence[1]];
-      const pattern = evidencePatterns.get(evidence[1]);
-      if (!source || !pattern) return send(404, { error: "No such evidence source" });
-      const offset = Number(url.searchParams.get("offset") ?? "-1");
-      const file = path.resolve(baseDir, source.file);
-      if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
-      return send(200, await readEvidenceWithPattern(file, pattern, offset));
-    }
-    const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
-    if (request.method === "POST" && run) {
-      const command = findCommand(manifest, run[1], run[2]);
-      if (!command) return send(404, { error: "No such command in the manifest" });
-      const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."));
-      return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
-    }
-    if (request.method === "POST" && url.pathname === "/results") {
-      const file = resolveResultsFile(resultsDir, manifest.id);
-      if (!file) return send(400, { error: "Invalid results file path" });
-      let markdown: string;
-      try {
-        markdown = await body(request, MAX_RESULTS_BYTES);
-      } catch (error) {
-        if (error instanceof PayloadTooLargeError) {
-          request.resume();
-          response.writeHead(413, { "content-type": "application/json", ...cors });
-          response.end(JSON.stringify({ error: "Payload too large" }));
+      if (request.method === "POST" && request.headers.origin !== appOrigin) {
+        return send(403, { error: `Only ${appOrigin} may run commands` });
+      }
+
+      if (request.method === "GET" && url.pathname === "/verso.js") {
+        const bundle = await getBundle();
+        if (bundle === null) return send(404, "Run npm run build first", "text/plain");
+        const headers: Record<string, string> = {
+          ...cors,
+          vary: "origin, accept-encoding",
+          "cache-control": "no-cache",
+          etag: bundle.etag,
+        };
+        if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
+          response.writeHead(304, headers);
+          response.end();
           return;
         }
-        throw error;
+        const gzip = acceptsGzip(request.headers["accept-encoding"]);
+        const payload = gzip ? bundle.gzip : bundle.content;
+        headers["content-type"] = "text/javascript";
+        headers["content-length"] = String(payload.length);
+        if (gzip) headers["content-encoding"] = "gzip";
+        response.writeHead(200, headers);
+        response.end(payload);
+        return;
       }
-      await mkdir(path.resolve(resultsDir), { recursive: true });
-      await writeFile(file, markdown);
-      return send(200, { file });
+      if (request.method === "GET" && url.pathname === "/manifest.json") {
+        response.writeHead(200, {
+          "content-type": "application/json",
+          "content-length": String(manifestJson.byteLength),
+          ...cors,
+        });
+        response.end(manifestJson);
+        return;
+      }
+      const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
+      if (request.method === "GET" && evidence) {
+        const source = manifest.evidence[evidence[1]];
+        const pattern = evidencePatterns.get(evidence[1]);
+        if (!source || !pattern) return send(404, { error: "No such evidence source" });
+        const offset = parseEvidenceOffset(url.searchParams.get("offset"));
+        if (offset === null) return send(400, { error: "Invalid offset" });
+        const file = path.resolve(baseDir, source.file);
+        if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
+        return send(200, await readEvidenceWithPattern(file, pattern, offset));
+      }
+      const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
+      if (request.method === "POST" && run) {
+        const command = findCommand(manifest, run[1], run[2]);
+        if (!command) return send(404, { error: "No such command in the manifest" });
+        const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."));
+        return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
+      }
+      if (request.method === "POST" && url.pathname === "/results") {
+        const file = resolveResultsFile(resultsDir, manifest.id);
+        if (!file) return send(400, { error: "Invalid results file path" });
+        let markdown: string;
+        try {
+          markdown = await body(request, MAX_RESULTS_BYTES);
+        } catch (error) {
+          if (error instanceof PayloadTooLargeError) {
+            request.resume();
+            response.writeHead(413, { "content-type": "application/json", ...cors });
+            response.end(JSON.stringify({ error: "Payload too large" }));
+            return;
+          }
+          throw error;
+        }
+        await mkdir(path.resolve(resultsDir), { recursive: true });
+        await writeFile(file, markdown);
+        return send(200, { file });
+      }
+      send(404, { error: "Not found" });
+    } catch (error) {
+      if (response.destroyed || response.writableEnded) return;
+      if (!response.headersSent) {
+        const message = error instanceof Error ? error.message : "Internal server error";
+        response.writeHead(500, { "content-type": "application/json", ...corsHeaders });
+        response.end(JSON.stringify({ error: message }));
+      } else {
+        response.destroy();
+      }
     }
-    send(404, { error: "Not found" });
   });
 
   server.on("listening", () => {
