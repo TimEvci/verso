@@ -1523,6 +1523,398 @@ describe("incremental evidence polling", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  const multiSourceManifest = {
+    version: 1,
+    id: "multi-v1",
+    title: "Multi-source v1",
+    repo: "Owner/app",
+    app: "http://127.0.0.1:3000",
+    evidence: {
+      webhooks: { file: "webhooks.log", match: "webhook (?<id>\\S+)", label: "Webhooks" },
+      orders: { file: "orders.log", match: "order (?<id>\\S+)", label: "Orders" },
+      emails: { file: "emails.log", match: "email (?<id>\\S+)", label: "Emails" },
+    },
+    items: [
+      {
+        id: "checkout.webhook.redelivery",
+        title: "Webhook redelivery is idempotent",
+        tags: ["money"],
+        steps: ["Trigger redelivery"],
+        expect: "Single order",
+        evidence: ["webhooks", "orders", "emails"],
+        actions: [],
+      },
+      {
+        id: "orders.list.empty",
+        title: "Empty order list",
+        tags: [],
+        steps: ["Open orders"],
+        expect: "Empty state",
+        evidence: [],
+        actions: [],
+      },
+    ],
+  };
+
+  async function mountMultiSourceOverlay(offsets: Record<string, number>) {
+    setAppUrl();
+    localStorage.setItem(
+      "verso:multi-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets,
+        current: 0,
+        detail: true,
+      }),
+    );
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      connectedCallback: () => Promise<void>;
+      disconnectedCallback: () => void;
+      refreshEvidence: () => Promise<void>;
+      markEvidence: () => Promise<void>;
+      go: (index: number, focus?: boolean) => void;
+    };
+    el.setAttribute("server", "http://127.0.0.1:4870");
+    mounted.push(el);
+    await el.connectedCallback();
+    return el;
+  }
+
+  it("fetches multiple evidence sources concurrently on refreshEvidence and renders once without persisting", async () => {
+    const requested: string[] = [];
+    let phase: "mount" | "poll" | "next" = "mount";
+    const pending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (phase === "mount") {
+          return jsonResponse({ offset: 10, entries: [], reset: false });
+        }
+        if (phase === "poll") {
+          if (url.includes("/evidence/webhooks?")) return pending.webhooks.promise;
+          if (url.includes("/evidence/orders?")) return pending.orders.promise;
+          if (url.includes("/evidence/emails?")) return pending.emails.promise;
+        }
+        return jsonResponse({ offset: 99, entries: [], reset: false });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    const panel = el.shadowRoot?.querySelector("[data-evidence]") as HTMLElement;
+    const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+    let renderWrites = 0;
+    if (descriptor?.set) {
+      Object.defineProperty(panel, "innerHTML", {
+        configurable: true,
+        get: () => descriptor.get?.call(panel) ?? "",
+        set(value: string) {
+          renderWrites++;
+          descriptor.set?.call(panel, value);
+        },
+      });
+    }
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+
+    phase = "poll";
+    requested.length = 0;
+    const pollPromise = el.refreshEvidence();
+
+    // All 3 source polls are dispatched concurrently before any response resolves
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=10",
+      "http://127.0.0.1:4870/evidence/orders?offset=10",
+      "http://127.0.0.1:4870/evidence/emails?offset=10",
+    ]);
+
+    // Resolve out of order
+    pending.emails.resolve(
+      jsonResponse({ offset: 35, entries: [{ text: "email e1", groups: { id: "e1" } }], reset: false }),
+    );
+    pending.webhooks.resolve(
+      jsonResponse({ offset: 15, entries: [{ text: "webhook w1", groups: { id: "w1" } }], reset: false }),
+    );
+    pending.orders.resolve(
+      jsonResponse({ offset: 25, entries: [{ text: "order o1", groups: { id: "o1" } }], reset: false }),
+    );
+    await pollPromise;
+
+    expect(renderWrites).toBe(1);
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(evidenceItems(el)).toEqual(["w1", "o1", "e1"]);
+
+    // Subsequent poll uses all three updated in-memory cursors concurrently
+    phase = "next";
+    requested.length = 0;
+    await el.refreshEvidence();
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=15",
+      "http://127.0.0.1:4870/evidence/orders?offset=25",
+      "http://127.0.0.1:4870/evidence/emails?offset=35",
+    ]);
+  });
+
+  it("fetches all evidence sources concurrently on markEvidence and persists once", async () => {
+    const requested: string[] = [];
+    const pending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (url.endsWith("/evidence/webhooks")) return pending.webhooks.promise;
+        if (url.endsWith("/evidence/orders")) return pending.orders.promise;
+        if (url.endsWith("/evidence/emails")) return pending.emails.promise;
+        return jsonResponse({ offset: 10, entries: [], reset: false });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+    requested.length = 0;
+    const markPromise = el.markEvidence();
+
+    // All 3 mark requests are in-flight before any response resolves
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks",
+      "http://127.0.0.1:4870/evidence/orders",
+      "http://127.0.0.1:4870/evidence/emails",
+    ]);
+
+    pending.orders.resolve(jsonResponse({ offset: 200 }));
+    pending.emails.resolve(jsonResponse({ offset: 300 }));
+    pending.webhooks.resolve(jsonResponse({ offset: 100 }));
+    await markPromise;
+
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(localStorage.getItem("verso:multi-v1") ?? "{}");
+    expect(saved.offsets).toEqual({
+      "checkout.webhook.redelivery:webhooks": 100,
+      "checkout.webhook.redelivery:orders": 200,
+      "checkout.webhook.redelivery:emails": 300,
+    });
+  });
+
+  it("pre-checks missing saved offsets before polling so partial cold offsets delegate to markEvidence without wasted fetches", async () => {
+    const requested: string[] = [];
+    const pending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (url.endsWith("/evidence/webhooks")) return pending.webhooks.promise;
+        if (url.endsWith("/evidence/orders")) return pending.orders.promise;
+        if (url.endsWith("/evidence/emails")) return pending.emails.promise;
+        return jsonResponse({ offset: 500, entries: [], reset: false });
+      }),
+    );
+
+    setAppUrl();
+    // Only the first source has a saved offset; the remaining sources are cold
+    localStorage.setItem(
+      "verso:multi-v1",
+      JSON.stringify({
+        records: {},
+        vars: {},
+        offsets: { "checkout.webhook.redelivery:webhooks": 10 },
+        current: 0,
+        detail: true,
+      }),
+    );
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+
+    const el = document.createElement("verso-overlay") as HTMLElement & {
+      connectedCallback: () => Promise<void>;
+      disconnectedCallback: () => void;
+      refreshEvidence: () => Promise<void>;
+    };
+    el.setAttribute("server", "http://127.0.0.1:4870");
+    mounted.push(el);
+
+    const connectPromise = el.connectedCallback();
+    await flushMicrotasks();
+
+    // Zero ?offset= poll requests were issued; markEvidence fetched all 3 concurrently
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/manifest.json",
+      "http://127.0.0.1:4870/evidence/webhooks",
+      "http://127.0.0.1:4870/evidence/orders",
+      "http://127.0.0.1:4870/evidence/emails",
+    ]);
+
+    pending.webhooks.resolve(jsonResponse({ offset: 111 }));
+    pending.orders.resolve(jsonResponse({ offset: 222 }));
+    pending.emails.resolve(jsonResponse({ offset: 333 }));
+    await connectPromise;
+
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(localStorage.getItem("verso:multi-v1") ?? "{}");
+    expect(saved.offsets).toEqual({
+      "checkout.webhook.redelivery:webhooks": 111,
+      "checkout.webhook.redelivery:orders": 222,
+      "checkout.webhook.redelivery:emails": 333,
+    });
+
+    // Next refresh polls all 3 sources concurrently from the newly marked offsets
+    requested.length = 0;
+    await el.refreshEvidence();
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=111",
+      "http://127.0.0.1:4870/evidence/orders?offset=222",
+      "http://127.0.0.1:4870/evidence/emails?offset=333",
+    ]);
+  });
+
+  it("discards stale multi-source refreshEvidence and markEvidence responses when switching items mid-flight", async () => {
+    let phase: "mount" | "slowPoll" | "slowMark" | "after" = "mount";
+    const pollPending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+    const markPending = {
+      webhooks: deferred<Response>(),
+      orders: deferred<Response>(),
+      emails: deferred<Response>(),
+    };
+    const requested: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        requested.push(url);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (phase === "mount") return jsonResponse({ offset: 10, entries: [], reset: false });
+        if (phase === "slowPoll") {
+          if (url.includes("/evidence/webhooks?")) return pollPending.webhooks.promise;
+          if (url.includes("/evidence/orders?")) return pollPending.orders.promise;
+          if (url.includes("/evidence/emails?")) return pollPending.emails.promise;
+        }
+        if (phase === "slowMark") {
+          if (url.endsWith("/evidence/webhooks")) return markPending.webhooks.promise;
+          if (url.endsWith("/evidence/orders")) return markPending.orders.promise;
+          if (url.endsWith("/evidence/emails")) return markPending.emails.promise;
+        }
+        return jsonResponse({ offset: 10, entries: [], reset: false });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    // Mid-flight refreshEvidence cancelled by switching to item 1
+    phase = "slowPoll";
+    const slowPoll = el.refreshEvidence();
+    pollPending.webhooks.resolve(
+      jsonResponse({ offset: 40, entries: [{ text: "webhook stale", groups: { id: "stale-w" } }], reset: false }),
+    );
+    el.go(1);
+    pollPending.orders.resolve(
+      jsonResponse({ offset: 50, entries: [{ text: "order stale", groups: { id: "stale-o" } }], reset: false }),
+    );
+    pollPending.emails.resolve(
+      jsonResponse({ offset: 60, entries: [{ text: "email stale", groups: { id: "stale-e" } }], reset: false }),
+    );
+    await slowPoll;
+
+    // Return to item 0 -> cursors were cleared, so it replays from saved offsets (10, 20, 30)
+    phase = "after";
+    requested.length = 0;
+    el.go(0);
+    await flushMicrotasks();
+    expect(requested).toEqual([
+      "http://127.0.0.1:4870/evidence/webhooks?offset=10",
+      "http://127.0.0.1:4870/evidence/orders?offset=20",
+      "http://127.0.0.1:4870/evidence/emails?offset=30",
+    ]);
+
+    // Mid-flight markEvidence cancelled by switching to item 1 must not mutate offsets or persist
+    phase = "slowMark";
+    const slowMark = el.markEvidence();
+    el.go(1);
+    const setItemSpy = vi.spyOn(localStorage, "setItem");
+    markPending.webhooks.resolve(jsonResponse({ offset: 901 }));
+    markPending.orders.resolve(jsonResponse({ offset: 902 }));
+    markPending.emails.resolve(jsonResponse({ offset: 903 }));
+    await slowMark;
+
+    expect(setItemSpy).not.toHaveBeenCalled();
+    const saved = JSON.parse(localStorage.getItem("verso:multi-v1") ?? "{}");
+    expect(saved.offsets).toEqual({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+  });
+
+  it("propagates fetch errors from Promise.all and resets refreshingGen for subsequent polls", async () => {
+    let failOnce = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith("/manifest.json")) return jsonResponse(multiSourceManifest);
+        if (failOnce && url.includes("/evidence/orders?")) {
+          throw new Error("network down");
+        }
+        return jsonResponse({
+          offset: 42,
+          entries: [{ text: `entry from ${url}`, groups: { id: url.split("/evidence/")[1]?.split("?")[0] ?? "" } }],
+          reset: false,
+        });
+      }),
+    );
+
+    const el = await mountMultiSourceOverlay({
+      "checkout.webhook.redelivery:webhooks": 10,
+      "checkout.webhook.redelivery:orders": 20,
+      "checkout.webhook.redelivery:emails": 30,
+    });
+
+    failOnce = true;
+    await expect(el.refreshEvidence()).rejects.toThrow("network down");
+
+    // Subsequent poll is not blocked by a stuck refreshingGen
+    failOnce = false;
+    await el.refreshEvidence();
+    expect(evidenceItems(el)).toEqual(["webhooks", "webhooks", "orders", "orders", "emails", "emails"]);
+  });
 });
 
 describe("VersoOverlay drafts, setup state, and compact completion banner", () => {

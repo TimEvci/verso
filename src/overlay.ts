@@ -258,9 +258,9 @@ export class VersoOverlay extends HTMLElement {
     this.saved = load(manifest);
     this.saved.current = Math.min(this.saved.current, manifest.items.length - 1);
     this.wideQuery = matchMedia("(min-width: 768px)");
-    this.wideQuery.addEventListener("change", this.onWideChange);
+    this.wideQuery.addEventListener?.("change", this.onWideChange);
     this.coarseQuery = matchMedia("(pointer: coarse)");
-    this.coarseQuery.addEventListener("change", this.onPointerChange);
+    this.coarseQuery.addEventListener?.("change", this.onPointerChange);
     this.render();
     this.root.addEventListener("click", (event) => this.onClick(event));
     this.root.addEventListener("input", (event) => {
@@ -280,8 +280,8 @@ export class VersoOverlay extends HTMLElement {
       this.focusFrame = 0;
     }
     document.removeEventListener("keydown", this.onKey, true);
-    this.wideQuery?.removeEventListener("change", this.onWideChange);
-    this.coarseQuery?.removeEventListener("change", this.onPointerChange);
+    this.wideQuery?.removeEventListener?.("change", this.onWideChange);
+    this.coarseQuery?.removeEventListener?.("change", this.onPointerChange);
   }
 
   private persist() {
@@ -478,14 +478,22 @@ export class VersoOverlay extends HTMLElement {
   private async markEvidence() {
     const gen = ++this.evidenceGen;
     this.cursors = {};
-    for (const source of this.item.evidence) {
-      const response = await fetch(`${this.server}/evidence/${source}`);
-      if (gen !== this.evidenceGen) return;
-      const { offset } = (await response.json()) as { offset: number };
-      if (gen !== this.evidenceGen) return;
-      this.saved.offsets[this.offsetKey(source)] = offset;
-      this.cursors[source] = offset;
-      this.evidence[source] = [];
+    const itemId = this.item.id;
+    const sources = [...this.item.evidence];
+    const results = await Promise.all(
+      sources.map(async (source) => {
+        const response = await fetch(`${this.server}/evidence/${source}`);
+        if (gen !== this.evidenceGen) return null;
+        const { offset } = (await response.json()) as { offset: number };
+        return { source, offset };
+      }),
+    );
+    if (gen !== this.evidenceGen) return;
+    for (const result of results) {
+      if (!result) continue;
+      this.saved.offsets[`${itemId}:${result.source}`] = result.offset;
+      this.cursors[result.source] = result.offset;
+      this.evidence[result.source] = [];
     }
     this.persist();
   }
@@ -497,25 +505,35 @@ export class VersoOverlay extends HTMLElement {
     this.refreshingGen = gen;
     let changed = false;
     try {
-      for (const source of this.item.evidence) {
-        const savedOffset = this.saved.offsets[this.offsetKey(source)];
-        if (savedOffset === undefined) {
-          await this.markEvidence();
-          return;
-        }
-        const cursor = this.cursors[source] ?? savedOffset;
-        const response = await fetch(`${this.server}/evidence/${source}?offset=${cursor}`);
-        if (gen !== this.evidenceGen) return;
-        const {
-          offset: nextOffset,
-          entries,
-          reset = false,
-        } = (await response.json()) as {
-          offset: number;
-          entries: EvidenceEntry[];
-          reset?: boolean;
-        };
-        if (gen !== this.evidenceGen) return;
+      const sources = [...this.item.evidence];
+      if (sources.some((source) => this.saved.offsets[this.offsetKey(source)] === undefined)) {
+        await this.markEvidence();
+        return;
+      }
+      const requests = sources.map((source) => ({
+        source,
+        cursor: this.cursors[source] ?? this.saved.offsets[this.offsetKey(source)],
+      }));
+      const results = await Promise.all(
+        requests.map(async ({ source, cursor }) => {
+          const response = await fetch(`${this.server}/evidence/${source}?offset=${cursor}`);
+          if (gen !== this.evidenceGen) return null;
+          const {
+            offset: nextOffset,
+            entries,
+            reset = false,
+          } = (await response.json()) as {
+            offset: number;
+            entries: EvidenceEntry[];
+            reset?: boolean;
+          };
+          return { source, cursor, nextOffset, entries, reset };
+        }),
+      );
+      if (gen !== this.evidenceGen) return;
+      for (const result of results) {
+        if (!result) continue;
+        const { source, cursor, nextOffset, entries, reset } = result;
         this.cursors[source] = nextOffset;
         const previous = this.evidence[source] ?? [];
         if (reset || nextOffset < cursor) {
