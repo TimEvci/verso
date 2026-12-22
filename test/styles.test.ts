@@ -266,4 +266,26 @@ describe("the overlay styles", () => {
       ).toBeGreaterThanOrEqual(3);
     }
   });
+
+  it("bounds the waiting pulse animation under five seconds and disables it for reduced motion", () => {
+    const pulseRule = rule(".pulse");
+    expect(pulseRule).toBeTruthy();
+    expect(pulseRule).not.toMatch(/\binfinite\b/);
+
+    const animMatch = pulseRule.match(/animation:\s*pulse\s+([\d.]+)(m?s)\s+[^\s;]+\s+(\d+)\s*;/);
+    expect(animMatch, ".pulse should declare a finite animation duration and iteration count").toBeTruthy();
+    const durationSeconds = animMatch?.[2] === "ms" ? Number(animMatch[1]) / 1000 : Number(animMatch?.[1]);
+    const iterations = Number(animMatch?.[3]);
+    expect(durationSeconds * iterations).toBeGreaterThan(0);
+    expect(durationSeconds * iterations).toBeLessThanOrEqual(5);
+
+    const reducedMotionMatch = overlayCss.match(/@media \(prefers-reduced-motion: reduce\) \{([^\n]*)\}/);
+    expect(reducedMotionMatch, "prefers-reduced-motion block").toBeTruthy();
+    const reducedMotion = reducedMotionMatch?.[1] ?? "";
+    expect(reducedMotion).toMatch(/\.pulse\b[^{]*\{[^}]*animation:\s*none\b/);
+    expect(
+      overlayCss.indexOf("@media (prefers-reduced-motion: reduce)"),
+      "prefers-reduced-motion block must appear after .pulse so animation: none wins the cascade",
+    ).toBeGreaterThan(overlayCss.indexOf("\n.pulse {"));
+  });
 });
