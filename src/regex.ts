@@ -186,9 +186,7 @@ class Parser {
           if (end >= 0) this.pos = end + 1;
         }
       } else {
-        // Inline modifiers like (?i:...)
-        const colon = this.pattern.indexOf(":", this.pos);
-        if (colon >= 0) this.pos = colon + 1;
+        throw new RegexSafetyError("inline modifiers are not allowed in evidence patterns");
       }
     }
     const body = this.parseAlternation();
@@ -347,31 +345,41 @@ class Parser {
 interface NodeInfo {
   nullable: boolean;
   first: CharSet;
+  leadingUnbounded: CharSet;
+  trailingUnbounded: CharSet;
   hasQuantifier: boolean;
   hasVariableQuantifier: boolean;
-}
-
-function unwrapGroup(node: Node): Node {
-  let current = node;
-  while (current.kind === "group" && !current.lookaround) {
-    current = current.body;
-  }
-  return current;
 }
 
 function analyze(node: Node, insideRepetition: boolean): NodeInfo {
   switch (node.kind) {
     case "empty":
     case "anchor":
-      return { nullable: true, first: EMPTY_SET, hasQuantifier: false, hasVariableQuantifier: false };
+      return {
+        nullable: true,
+        first: EMPTY_SET,
+        leadingUnbounded: EMPTY_SET,
+        trailingUnbounded: EMPTY_SET,
+        hasQuantifier: false,
+        hasVariableQuantifier: false,
+      };
     case "char":
-      return { nullable: false, first: node.set, hasQuantifier: false, hasVariableQuantifier: false };
+      return {
+        nullable: false,
+        first: node.set,
+        leadingUnbounded: EMPTY_SET,
+        trailingUnbounded: EMPTY_SET,
+        hasQuantifier: false,
+        hasVariableQuantifier: false,
+      };
     case "group": {
       const inner = analyze(node.body, insideRepetition);
       if (node.lookaround) {
         return {
           nullable: true,
           first: EMPTY_SET,
+          leadingUnbounded: EMPTY_SET,
+          trailingUnbounded: EMPTY_SET,
           hasQuantifier: inner.hasQuantifier,
           hasVariableQuantifier: inner.hasVariableQuantifier,
         };
@@ -381,29 +389,26 @@ function analyze(node: Node, insideRepetition: boolean): NodeInfo {
     case "sequence": {
       let nullable = true;
       let first = EMPTY_SET;
+      let leadingUnbounded = EMPTY_SET;
+      let trailingUnbounded = EMPTY_SET;
       let hasQuantifier = false;
       let hasVariableQuantifier = false;
-      let prevUnbounded: CharSet | undefined;
 
       for (const item of node.items) {
         const info = analyze(item, insideRepetition);
-        if (nullable) first = union(first, info.first);
+        if (intersects(trailingUnbounded, info.leadingUnbounded)) {
+          throw new RegexSafetyError("adjacent overlapping unbounded quantifiers are not allowed");
+        }
+        if (nullable) {
+          first = union(first, info.first);
+          leadingUnbounded = union(leadingUnbounded, info.leadingUnbounded);
+        }
         nullable = nullable && info.nullable;
+        trailingUnbounded = info.nullable ? union(trailingUnbounded, info.trailingUnbounded) : info.trailingUnbounded;
         hasQuantifier = hasQuantifier || info.hasQuantifier;
         hasVariableQuantifier = hasVariableQuantifier || info.hasVariableQuantifier;
-
-        const unwrapped = unwrapGroup(item);
-        const isUnbounded = unwrapped.kind === "quantifier" && unwrapped.max === Infinity;
-        if (isUnbounded) {
-          if (prevUnbounded && intersects(prevUnbounded, info.first)) {
-            throw new RegexSafetyError("adjacent overlapping unbounded quantifiers are not allowed");
-          }
-          prevUnbounded = info.first;
-        } else if (!info.nullable) {
-          prevUnbounded = undefined;
-        }
       }
-      return { nullable, first, hasQuantifier, hasVariableQuantifier };
+      return { nullable, first, leadingUnbounded, trailingUnbounded, hasQuantifier, hasVariableQuantifier };
     }
     case "alternation": {
       const infos = node.branches.map((branch) => analyze(branch, insideRepetition));
@@ -421,15 +426,19 @@ function analyze(node: Node, insideRepetition: boolean): NodeInfo {
       }
       let nullable = false;
       let first = EMPTY_SET;
+      let leadingUnbounded = EMPTY_SET;
+      let trailingUnbounded = EMPTY_SET;
       let hasQuantifier = false;
       let hasVariableQuantifier = false;
       for (const info of infos) {
         nullable = nullable || info.nullable;
         first = union(first, info.first);
+        leadingUnbounded = union(leadingUnbounded, info.leadingUnbounded);
+        trailingUnbounded = union(trailingUnbounded, info.trailingUnbounded);
         hasQuantifier = hasQuantifier || info.hasQuantifier;
         hasVariableQuantifier = hasVariableQuantifier || info.hasVariableQuantifier;
       }
-      return { nullable, first, hasQuantifier, hasVariableQuantifier };
+      return { nullable, first, leadingUnbounded, trailingUnbounded, hasQuantifier, hasVariableQuantifier };
     }
     case "quantifier": {
       const repeating = node.max > 1;
@@ -444,14 +453,30 @@ function analyze(node: Node, insideRepetition: boolean): NodeInfo {
       if (repeating && (inner.hasQuantifier || inner.hasVariableQuantifier)) {
         throw new RegexSafetyError("nested quantifiers are not allowed");
       }
+      const unbounded = node.max === Infinity;
+      const leadingUnbounded = unbounded ? inner.first : node.max === 0 ? EMPTY_SET : inner.leadingUnbounded;
+      const trailingUnbounded = unbounded ? inner.first : node.max === 0 ? EMPTY_SET : inner.trailingUnbounded;
       return {
         nullable: node.min === 0 || inner.nullable,
-        first: inner.first,
+        first: node.max === 0 ? EMPTY_SET : inner.first,
+        leadingUnbounded,
+        trailingUnbounded,
         hasQuantifier: true,
         hasVariableQuantifier: variable || inner.hasVariableQuantifier,
       };
     }
   }
+}
+
+export function checkEvidenceRegexSafety(pattern: string): { ok: true } | { ok: false; reason: string } {
+  try {
+    const ast = new Parser(pattern).parse();
+    analyze(ast, false);
+  } catch (error) {
+    const detail = error instanceof RegexSafetyError ? error.message : "unsafe regular expression";
+    return { ok: false, reason: `"match" is an unsafe regular expression (${detail})` };
+  }
+  return { ok: true };
 }
 
 export function validateEvidenceRegex(pattern: string): { ok: true } | { ok: false; reason: string } {
@@ -466,12 +491,5 @@ export function validateEvidenceRegex(pattern: string): { ok: true } | { ok: fal
   } catch {
     return { ok: false, reason: '"match" is not a valid regular expression' };
   }
-  try {
-    const ast = new Parser(pattern).parse();
-    analyze(ast, false);
-  } catch (error) {
-    const detail = error instanceof RegexSafetyError ? error.message : "unsafe regular expression";
-    return { ok: false, reason: `"match" is an unsafe regular expression (${detail})` };
-  }
-  return { ok: true };
+  return checkEvidenceRegexSafety(pattern);
 }
