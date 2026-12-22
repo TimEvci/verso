@@ -160,11 +160,22 @@ export interface EvidenceEntry {
   groups: Record<string, string>;
 }
 
+export function parseEvidenceOffset(raw: string | null): number | null {
+  if (raw === null) return -1;
+  if (!/^-?\d+$/.test(raw)) return null;
+  const offset = Number(raw);
+  if (!Number.isSafeInteger(offset)) return null;
+  return offset === 0 ? 0 : offset;
+}
+
 async function readEvidenceInternal(
   file: string,
   match: string | RegExp,
   offset: number,
 ): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean; ino?: number }> {
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new RangeError(`Invalid evidence offset: ${offset}`);
+  }
   const stats = await fileStat(file);
   if (stats === undefined) return { offset: 0, entries: [], reset: true };
   const { size, ino } = stats;
@@ -246,7 +257,7 @@ function parseStreamSources(
     const check = validateEvidenceRegex(def.match);
     if (!check.ok) return { ok: false, status: 400, error: check.reason };
     const parsedOffset = Number(rawOffset);
-    const cursor = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+    const cursor = Number.isSafeInteger(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
     seen.add(name);
     sources.push({
       name,
@@ -532,271 +543,285 @@ export function createVersoServer({
 
   const activeStreams = new Set<() => void>();
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
-    if (!isAllowedHost(request.headers.host)) {
-      response.writeHead(403, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: "Forbidden host" }));
-      return;
-    }
-    const snapshot = await getManifestSnapshot();
-    if (!snapshot.ok) {
-      response.writeHead(500, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: snapshot.error }));
-      return;
-    }
-    const { manifest, appOrigin, cors, manifestJson } = snapshot;
-    const send = (status: number, payload: unknown, type = "application/json") => {
-      response.writeHead(status, { "content-type": type, ...cors });
-      response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
-    };
-    const url = new URL(request.url ?? "/", "http://verso.local");
-    if (request.method === "OPTIONS") {
-      response.writeHead(204, { "content-type": "text/plain", "content-length": "0", ...cors });
-      response.end();
-      return;
-    }
-    if (request.method === "POST" && request.headers.origin !== appOrigin) {
-      return send(403, { error: `Only ${appOrigin} may run commands` });
-    }
-
-    if (request.method === "GET" && url.pathname === "/verso.js") {
-      const bundle = await getBundle();
-      if (bundle === null) return send(404, "Run npm run build first", "text/plain");
-      const headers: Record<string, string> = {
-        ...cors,
-        vary: "origin, accept-encoding",
-        "cache-control": "no-cache",
-        etag: bundle.etag,
+    let corsHeaders: Record<string, string> = {};
+    try {
+      if (!isAllowedHost(request.headers.host)) {
+        response.writeHead(403, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "Forbidden host" }));
+        return;
+      }
+      const snapshot = await getManifestSnapshot();
+      if (!snapshot.ok) {
+        response.writeHead(500, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: snapshot.error }));
+        return;
+      }
+      const { manifest, appOrigin, cors, manifestJson } = snapshot;
+      corsHeaders = cors;
+      const send = (status: number, payload: unknown, type = "application/json") => {
+        response.writeHead(status, { "content-type": type, ...cors });
+        response.end(type === "application/json" ? JSON.stringify(payload) : String(payload));
       };
-      if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
-        response.writeHead(304, headers);
+      const url = new URL(request.url ?? "/", "http://verso.local");
+      if (request.method === "OPTIONS") {
+        response.writeHead(204, { "content-type": "text/plain", "content-length": "0", ...cors });
         response.end();
         return;
       }
-      const gzip = acceptsGzip(request.headers["accept-encoding"]);
-      const payload = gzip ? bundle.gzip : bundle.content;
-      headers["content-type"] = "text/javascript";
-      headers["content-length"] = String(payload.length);
-      if (gzip) headers["content-encoding"] = "gzip";
-      response.writeHead(200, headers);
-      response.end(payload);
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/manifest.json") {
-      response.writeHead(200, {
-        "content-type": "application/json",
-        "content-length": String(manifestJson.byteLength),
-        ...cors,
-      });
-      response.end(manifestJson);
-      return;
-    }
-    if (request.method === "GET" && url.pathname === "/evidence/stream") {
-      const parsed = parseStreamSources(url, manifest, baseDir);
-      if (!parsed.ok) return send(parsed.status, { error: parsed.error });
-      response.writeHead(200, {
-        "content-type": "text/event-stream",
-        "cache-control": "no-cache",
-        connection: "keep-alive",
-        ...cors,
-      });
-      response.flushHeaders?.();
-
-      let closed = false;
-      const watchers = new Map<
-        string,
-        {
-          watcher?: FSWatcher;
-          timer?: ReturnType<typeof setTimeout>;
-          attachGen: number;
-          reading: boolean;
-          pending: boolean;
-        }
-      >();
-
-      const cleanup = () => {
-        if (closed) return;
-        closed = true;
-        activeStreams.delete(cleanup);
-        for (const entry of watchers.values()) {
-          if (entry.timer) clearTimeout(entry.timer);
-          entry.watcher?.close();
-          entry.watcher = undefined;
-        }
-        watchers.clear();
-        if (!response.writableEnded) response.end();
-      };
-
-      activeStreams.add(cleanup);
-      request.on("close", cleanup);
-      response.on("close", cleanup);
-      response.on("error", cleanup);
-
-      const byFile = new Map<string, StreamSourceState[]>();
-      for (const source of parsed.sources) {
-        const list = byFile.get(source.file) ?? [];
-        list.push(source);
-        byFile.set(source.file, list);
+      if (request.method === "POST" && request.headers.origin !== appOrigin) {
+        return send(403, { error: `Only ${appOrigin} may run commands` });
       }
 
-      const processFile = async (filePath: string, sources: StreamSourceState[], isSnapshot: boolean) => {
-        const state = watchers.get(filePath);
-        if (!state || closed) return;
-        if (state.reading) {
-          state.pending = true;
+      if (request.method === "GET" && url.pathname === "/verso.js") {
+        const bundle = await getBundle();
+        if (bundle === null) return send(404, "Run npm run build first", "text/plain");
+        const headers: Record<string, string> = {
+          ...cors,
+          vary: "origin, accept-encoding",
+          "cache-control": "no-cache",
+          etag: bundle.etag,
+        };
+        if (etagMatches(request.headers["if-none-match"], bundle.etag)) {
+          response.writeHead(304, headers);
+          response.end();
           return;
         }
-        state.reading = true;
-        try {
-          for (const source of sources) {
-            if (closed) return;
-            const prevIno = source.ino;
-            let result = await readEvidenceInternal(source.file, source.pattern, source.cursor);
-            if (closed) return;
-            if (isSnapshot) {
-              source.cursor = result.offset;
-              source.ino = result.ino;
-              sendSse(response, "snapshot", { source: source.name, offset: result.offset, entries: result.entries });
-              continue;
-            }
-            const replaced = prevIno !== undefined && result.ino !== undefined && result.ino !== prevIno;
-            if (replaced && !result.reset && source.cursor > 0) {
-              result = await readEvidenceInternal(source.file, source.pattern, 0);
-              if (closed) return;
-            }
-            if (replaced || result.reset) {
-              const unchangedEmpty =
-                !replaced &&
-                result.entries.length === 0 &&
-                result.offset === 0 &&
-                source.cursor === 0 &&
-                prevIno === undefined;
-              source.cursor = result.offset;
-              source.ino = result.ino;
-              if (!unchangedEmpty) {
-                sendSse(response, "reset", { source: source.name, offset: result.offset, entries: result.entries });
-              }
-            } else {
-              source.cursor = result.offset;
-              source.ino = result.ino;
-              if (result.entries.length > 0) {
-                sendSse(response, "append", { source: source.name, offset: result.offset, entries: result.entries });
-              }
-            }
+        const gzip = acceptsGzip(request.headers["accept-encoding"]);
+        const payload = gzip ? bundle.gzip : bundle.content;
+        headers["content-type"] = "text/javascript";
+        headers["content-length"] = String(payload.length);
+        if (gzip) headers["content-encoding"] = "gzip";
+        response.writeHead(200, headers);
+        response.end(payload);
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/manifest.json") {
+        response.writeHead(200, {
+          "content-type": "application/json",
+          "content-length": String(manifestJson.byteLength),
+          ...cors,
+        });
+        response.end(manifestJson);
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/evidence/stream") {
+        const parsed = parseStreamSources(url, manifest, baseDir);
+        if (!parsed.ok) return send(parsed.status, { error: parsed.error });
+        response.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+          ...cors,
+        });
+        response.flushHeaders?.();
+
+        let closed = false;
+        const watchers = new Map<
+          string,
+          {
+            watcher?: FSWatcher;
+            timer?: ReturnType<typeof setTimeout>;
+            attachGen: number;
+            reading: boolean;
+            pending: boolean;
           }
-        } finally {
-          state.reading = false;
-          if (state.pending && !closed) {
-            state.pending = false;
-            void processFile(filePath, sources, false);
+        >();
+
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          activeStreams.delete(cleanup);
+          for (const entry of watchers.values()) {
+            if (entry.timer) clearTimeout(entry.timer);
+            entry.watcher?.close();
+            entry.watcher = undefined;
           }
+          watchers.clear();
+          if (!response.writableEnded) response.end();
+        };
+
+        activeStreams.add(cleanup);
+        request.on("close", cleanup);
+        response.on("close", cleanup);
+        response.on("error", cleanup);
+
+        const byFile = new Map<string, StreamSourceState[]>();
+        for (const source of parsed.sources) {
+          const list = byFile.get(source.file) ?? [];
+          list.push(source);
+          byFile.set(source.file, list);
         }
-      };
 
-      const schedule = (filePath: string, sources: StreamSourceState[]) => {
-        const state = watchers.get(filePath);
-        if (!state || closed) return;
-        if (state.timer) clearTimeout(state.timer);
-        state.timer = setTimeout(() => {
-          state.timer = undefined;
-          void processFile(filePath, sources, false);
-        }, EVIDENCE_WATCH_DEBOUNCE_MS);
-      };
-
-      const attachWatcher = async (filePath: string, sources: StreamSourceState[]) => {
-        const state = watchers.get(filePath);
-        if (!state || closed) return;
-        const gen = ++state.attachGen;
-        state.watcher?.close();
-        state.watcher = undefined;
-
-        const targetExists = await pathExists(filePath);
-        if (closed || state.attachGen !== gen) return;
-        const watchTarget = targetExists ? filePath : await nearestExistingDir(filePath);
-        if (closed || state.attachGen !== gen) return;
-        const watchingFile = targetExists;
-        try {
-          const watcher = watch(watchTarget, (eventType) => {
-            if (closed || state.attachGen !== gen) return;
-            if (watchingFile) {
-              if (eventType === "rename") {
-                void attachWatcher(filePath, sources);
-              }
-              schedule(filePath, sources);
-            } else {
-              void (async () => {
-                if (closed || state.attachGen !== gen) return;
-                if (await pathExists(filePath)) {
-                  if (closed || state.attachGen !== gen) return;
-                  void attachWatcher(filePath, sources);
-                  schedule(filePath, sources);
-                } else if ((await nearestExistingDir(filePath)) !== watchTarget) {
-                  if (closed || state.attachGen !== gen) return;
-                  void attachWatcher(filePath, sources);
-                }
-              })();
-            }
-          });
-          watcher.on("error", () => {
-            if (closed || state.attachGen !== gen) return;
-            void attachWatcher(filePath, sources);
-            schedule(filePath, sources);
-          });
-          if (closed || state.attachGen !== gen) {
-            watcher.close();
+        const processFile = async (filePath: string, sources: StreamSourceState[], isSnapshot: boolean) => {
+          const state = watchers.get(filePath);
+          if (!state || closed) return;
+          if (state.reading) {
+            state.pending = true;
             return;
           }
-          state.watcher = watcher;
-        } catch {
-          if (!closed && watchingFile && state.attachGen === gen) {
-            void attachWatcher(filePath, sources);
+          state.reading = true;
+          try {
+            for (const source of sources) {
+              if (closed) return;
+              const prevIno = source.ino;
+              let result = await readEvidenceInternal(source.file, source.pattern, source.cursor);
+              if (closed) return;
+              if (isSnapshot) {
+                source.cursor = result.offset;
+                source.ino = result.ino;
+                sendSse(response, "snapshot", { source: source.name, offset: result.offset, entries: result.entries });
+                continue;
+              }
+              const replaced = prevIno !== undefined && result.ino !== undefined && result.ino !== prevIno;
+              if (replaced && !result.reset && source.cursor > 0) {
+                result = await readEvidenceInternal(source.file, source.pattern, 0);
+                if (closed) return;
+              }
+              if (replaced || result.reset) {
+                const unchangedEmpty =
+                  !replaced &&
+                  result.entries.length === 0 &&
+                  result.offset === 0 &&
+                  source.cursor === 0 &&
+                  prevIno === undefined;
+                source.cursor = result.offset;
+                source.ino = result.ino;
+                if (!unchangedEmpty) {
+                  sendSse(response, "reset", { source: source.name, offset: result.offset, entries: result.entries });
+                }
+              } else {
+                source.cursor = result.offset;
+                source.ino = result.ino;
+                if (result.entries.length > 0) {
+                  sendSse(response, "append", { source: source.name, offset: result.offset, entries: result.entries });
+                }
+              }
+            }
+          } finally {
+            state.reading = false;
+            if (state.pending && !closed) {
+              state.pending = false;
+              void processFile(filePath, sources, false);
+            }
           }
-        }
-      };
+        };
 
-      for (const filePath of byFile.keys()) {
-        watchers.set(filePath, { attachGen: 0, reading: false, pending: false });
-      }
-      await Promise.all([...byFile.entries()].map(([filePath, sources]) => attachWatcher(filePath, sources)));
-      if (closed) return;
-      await Promise.all([...byFile.entries()].map(([filePath, sources]) => processFile(filePath, sources, true)));
-      return;
-    }
-    const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
-    if (request.method === "GET" && evidence) {
-      const source = manifest.evidence[evidence[1]];
-      if (!source) return send(404, { error: "No such evidence source" });
-      const offset = Number(url.searchParams.get("offset") ?? "-1");
-      const file = path.resolve(baseDir, source.file);
-      if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
-      return send(200, await readEvidence(file, source.match, offset));
-    }
-    const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
-    if (request.method === "POST" && run) {
-      const command = findCommand(manifest, run[1], run[2]);
-      if (!command) return send(404, { error: "No such command in the manifest" });
-      const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."));
-      return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
-    }
-    if (request.method === "POST" && url.pathname === "/results") {
-      const file = resolveResultsFile(resultsDir, manifest.id);
-      if (!file) return send(400, { error: "Invalid results file path" });
-      let markdown: string;
-      try {
-        markdown = await body(request, MAX_RESULTS_BYTES);
-      } catch (error) {
-        if (error instanceof PayloadTooLargeError) {
-          request.resume();
-          response.writeHead(413, { "content-type": "application/json", ...cors });
-          response.end(JSON.stringify({ error: "Payload too large" }));
-          return;
+        const schedule = (filePath: string, sources: StreamSourceState[]) => {
+          const state = watchers.get(filePath);
+          if (!state || closed) return;
+          if (state.timer) clearTimeout(state.timer);
+          state.timer = setTimeout(() => {
+            state.timer = undefined;
+            void processFile(filePath, sources, false);
+          }, EVIDENCE_WATCH_DEBOUNCE_MS);
+        };
+
+        const attachWatcher = async (filePath: string, sources: StreamSourceState[]) => {
+          const state = watchers.get(filePath);
+          if (!state || closed) return;
+          const gen = ++state.attachGen;
+          state.watcher?.close();
+          state.watcher = undefined;
+
+          const targetExists = await pathExists(filePath);
+          if (closed || state.attachGen !== gen) return;
+          const watchTarget = targetExists ? filePath : await nearestExistingDir(filePath);
+          if (closed || state.attachGen !== gen) return;
+          const watchingFile = targetExists;
+          try {
+            const watcher = watch(watchTarget, (eventType) => {
+              if (closed || state.attachGen !== gen) return;
+              if (watchingFile) {
+                if (eventType === "rename") {
+                  void attachWatcher(filePath, sources);
+                }
+                schedule(filePath, sources);
+              } else {
+                void (async () => {
+                  if (closed || state.attachGen !== gen) return;
+                  if (await pathExists(filePath)) {
+                    if (closed || state.attachGen !== gen) return;
+                    void attachWatcher(filePath, sources);
+                    schedule(filePath, sources);
+                  } else if ((await nearestExistingDir(filePath)) !== watchTarget) {
+                    if (closed || state.attachGen !== gen) return;
+                    void attachWatcher(filePath, sources);
+                  }
+                })();
+              }
+            });
+            watcher.on("error", () => {
+              if (closed || state.attachGen !== gen) return;
+              void attachWatcher(filePath, sources);
+              schedule(filePath, sources);
+            });
+            if (closed || state.attachGen !== gen) {
+              watcher.close();
+              return;
+            }
+            state.watcher = watcher;
+          } catch {
+            if (!closed && watchingFile && state.attachGen === gen) {
+              void attachWatcher(filePath, sources);
+            }
+          }
+        };
+
+        for (const filePath of byFile.keys()) {
+          watchers.set(filePath, { attachGen: 0, reading: false, pending: false });
         }
-        throw error;
+        await Promise.all([...byFile.entries()].map(([filePath, sources]) => attachWatcher(filePath, sources)));
+        if (closed) return;
+        await Promise.all([...byFile.entries()].map(([filePath, sources]) => processFile(filePath, sources, true)));
+        return;
       }
-      await mkdir(path.resolve(resultsDir), { recursive: true });
-      await writeFile(file, markdown);
-      return send(200, { file });
+      const evidence = url.pathname.match(/^\/evidence\/([\w-]+)$/);
+      if (request.method === "GET" && evidence) {
+        const source = manifest.evidence[evidence[1]];
+        if (!source) return send(404, { error: "No such evidence source" });
+        const offset = parseEvidenceOffset(url.searchParams.get("offset"));
+        if (offset === null) return send(400, { error: "Invalid offset" });
+        const file = path.resolve(baseDir, source.file);
+        if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
+        return send(200, await readEvidence(file, source.match, offset));
+      }
+      const run = url.pathname.match(/^\/run\/([\w.-]+)\/([\w-]+)$/);
+      if (request.method === "POST" && run) {
+        const command = findCommand(manifest, run[1], run[2]);
+        if (!command) return send(404, { error: "No such command in the manifest" });
+        const result = await runCommand(command.run, path.resolve(baseDir, manifest.cwd ?? "."));
+        return send(result.code === 0 ? 200 : 500, { ...result, json: lastJsonLine(result.stdout) });
+      }
+      if (request.method === "POST" && url.pathname === "/results") {
+        const file = resolveResultsFile(resultsDir, manifest.id);
+        if (!file) return send(400, { error: "Invalid results file path" });
+        let markdown: string;
+        try {
+          markdown = await body(request, MAX_RESULTS_BYTES);
+        } catch (error) {
+          if (error instanceof PayloadTooLargeError) {
+            request.resume();
+            response.writeHead(413, { "content-type": "application/json", ...cors });
+            response.end(JSON.stringify({ error: "Payload too large" }));
+            return;
+          }
+          throw error;
+        }
+        await mkdir(path.resolve(resultsDir), { recursive: true });
+        await writeFile(file, markdown);
+        return send(200, { file });
+      }
+      send(404, { error: "Not found" });
+    } catch (error) {
+      if (response.destroyed || response.writableEnded) return;
+      if (!response.headersSent) {
+        const message = error instanceof Error ? error.message : "Internal server error";
+        response.writeHead(500, { "content-type": "application/json", ...corsHeaders });
+        response.end(JSON.stringify({ error: message }));
+      } else {
+        response.destroy();
+      }
     }
-    send(404, { error: "Not found" });
   });
   server.on("listening", () => {
     startManifestWatcher();

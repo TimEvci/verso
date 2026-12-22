@@ -430,6 +430,64 @@ describe("the Verso companion server", () => {
       testServer.close();
     }
   });
+
+  it("rejects non-integer, empty, and non-finite evidence offsets with 400 and stays healthy", async () => {
+    for (const badOffset of ["NaN", "abc", "1.5", "Infinity", "-Infinity", "", "   ", "9007199254740992"]) {
+      const response = await fetch(`${base}/evidence/emails?offset=${encodeURIComponent(badOffset)}`, {
+        headers: { origin: "https://untrusted.example" },
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Invalid offset" });
+    }
+
+    const health = await fetch(`${base}/manifest.json`);
+    expect(health.status).toBe(200);
+  });
+
+  it("preserves omitted, -1, 0, and large safe integer evidence offsets", async () => {
+    const omitted = await fetch(`${base}/evidence/emails`);
+    expect(omitted.status).toBe(200);
+    const omittedBody = await omitted.json();
+    expect(omittedBody.entries).toEqual([]);
+    expect(omittedBody.offset).toBeGreaterThan(0);
+
+    const negativeOne = await fetch(`${base}/evidence/emails?offset=-1`);
+    expect(negativeOne.status).toBe(200);
+    expect(await negativeOne.json()).toEqual(omittedBody);
+
+    const zero = await fetch(`${base}/evidence/emails?offset=0`);
+    expect(zero.status).toBe(200);
+    expect((await zero.json()).reset).toBe(false);
+
+    const beyondSize = await fetch(`${base}/evidence/emails?offset=${omittedBody.offset + 10_000}`);
+    expect(beyondSize.status).toBe(200);
+    expect((await beyondSize.json()).reset).toBe(true);
+  });
+
+  it("rejects invalid offsets passed directly to readEvidence", async () => {
+    for (const badOffset of [
+      Number.NaN,
+      1.5,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      await expect(readEvidence(log, ".*", badOffset)).rejects.toThrow(RangeError);
+    }
+  });
+
+  it("catches unexpected async request handler errors with 500 and keeps the server alive", async () => {
+    const statSpy = vi.mocked(fsPromises.stat);
+    statSpy.mockRejectedValueOnce(Object.assign(new Error("permission denied"), { code: "EACCES" }));
+
+    const failed = await fetch(`${base}/evidence/emails?offset=0`);
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({ error: "permission denied" });
+
+    const health = await fetch(`${base}/manifest.json`);
+    expect(health.status).toBe(200);
+  });
 });
 
 describe("isAllowedHost", () => {
