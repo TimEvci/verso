@@ -75,6 +75,8 @@ interface EvidenceEntry {
 }
 
 type FocusTarget =
+  | { kind: "launcher" }
+  | { kind: "close" }
   | { kind: "note"; start: number | null; end: number | null; direction: "forward" | "backward" | "none" | null }
   | { kind: "row"; index: string }
   | { kind: "detail" }
@@ -259,9 +261,9 @@ export class VersoOverlay extends HTMLElement {
     this.saved = load(manifest);
     this.saved.current = Math.min(this.saved.current, manifest.items.length - 1);
     this.wideQuery = matchMedia("(min-width: 768px)");
-    this.wideQuery.addEventListener?.("change", this.onWideChange);
+    this.wideQuery?.addEventListener?.("change", this.onWideChange);
     this.coarseQuery = matchMedia("(pointer: coarse)");
-    this.coarseQuery.addEventListener?.("change", this.onPointerChange);
+    this.coarseQuery?.addEventListener?.("change", this.onPointerChange);
     this.render();
     this.root.addEventListener("click", (event) => this.onClick(event));
     this.root.addEventListener("input", (event) => {
@@ -299,6 +301,7 @@ export class VersoOverlay extends HTMLElement {
   }
 
   private setDraft(itemId: string, value: string) {
+    this.saved.drafts ??= {};
     if (value) this.saved.drafts[itemId] = value;
     else delete this.saved.drafts[itemId];
     this.persist();
@@ -334,6 +337,17 @@ export class VersoOverlay extends HTMLElement {
     });
   }
 
+  private scheduleFocusRestore(target: FocusTarget) {
+    if (this.focusFrame) cancelAnimationFrame(this.focusFrame);
+    this.focusFrame = requestAnimationFrame(() => {
+      this.focusFrame = 0;
+      if (!this.isConnected || this.root.activeElement) return;
+      if (document.activeElement && document.activeElement !== document.body && document.activeElement !== this) return;
+      const panel = this.root.querySelector<HTMLElement>("[data-panel]");
+      if (panel) this.restoreFocus(panel, target);
+    });
+  }
+
   private setOpen(open: boolean) {
     const drawer = this.drawer;
     if (!drawer) return;
@@ -352,9 +366,14 @@ export class VersoOverlay extends HTMLElement {
     this.root.querySelector<HTMLElement>(target)?.focus({ preventScroll: true });
   }
 
-  private captureFocus(panel: HTMLElement): FocusTarget | undefined {
+  private captureFocus(panel: HTMLElement | null, includeShell = false): FocusTarget | undefined {
     const active = this.root.activeElement;
-    if (!active || !panel.contains(active)) return undefined;
+    if (!active) return undefined;
+    if (includeShell) {
+      if (active.matches("[data-launcher]")) return { kind: "launcher" };
+      if (active.matches("ui-drawer-handle button")) return { kind: "fallback" };
+    }
+    if (!panel || !panel.contains(active)) return undefined;
     if (active instanceof HTMLTextAreaElement && active.matches("[data-note]")) {
       return {
         kind: "note",
@@ -363,6 +382,7 @@ export class VersoOverlay extends HTMLElement {
         direction: active.selectionDirection,
       };
     }
+    if (active.matches("ui-drawer-close button")) return { kind: "close" };
     const row = active.getAttribute("data-row");
     if (row !== null) return { kind: "row", index: row };
     if (active.hasAttribute("data-detail")) return { kind: "detail" };
@@ -377,6 +397,11 @@ export class VersoOverlay extends HTMLElement {
 
   private restoreFocus(panel: HTMLElement, target: FocusTarget | undefined) {
     if (!target) return;
+    if (target.kind === "launcher") {
+      this.root.querySelector<HTMLElement>("[data-launcher]")?.focus({ preventScroll: true });
+      return;
+    }
+    if (this.saved.folded) return;
     if (target.kind === "note") {
       const note = panel.querySelector<HTMLTextAreaElement>("textarea[data-note]");
       if (note && !note.disabled) {
@@ -392,7 +417,9 @@ export class VersoOverlay extends HTMLElement {
       return;
     }
     let match: HTMLElement | null = null;
-    if (target.kind === "row") match = panel.querySelector<HTMLElement>(`[data-row="${escapeAttr(target.index)}"]`);
+    if (target.kind === "close") match = panel.querySelector<HTMLElement>("ui-drawer-close button");
+    else if (target.kind === "row")
+      match = panel.querySelector<HTMLElement>(`[data-row="${escapeAttr(target.index)}"]`);
     else if (target.kind === "detail") match = panel.querySelector<HTMLElement>("[data-detail]");
     else if (target.kind === "help") match = panel.querySelector<HTMLElement>("[data-help]");
     else if (target.kind === "do") {
@@ -740,21 +767,14 @@ export class VersoOverlay extends HTMLElement {
     if (!this.manifest) return;
     const wide = this.wide;
     if (this.drawer && this.shellWide === wide) return;
+    const panel = this.root.querySelector<HTMLElement>("[data-panel]");
+    const preservedFocus = this.captureFocus(panel, true);
     const noteEl = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
-    const noteFocused = noteEl !== null && this.root.activeElement === noteEl;
-    const selectionStart = noteFocused ? noteEl.selectionStart : null;
-    const selectionEnd = noteFocused ? noteEl.selectionEnd : null;
     if (noteEl) this.setDraft(this.item.id, noteEl.value);
     if (this.drawer) this.saved.folded = !this.isOpen;
     this.shell();
-    this.render();
-    if (noteFocused) {
-      const nextNote = this.root.querySelector<HTMLTextAreaElement>("textarea[data-note]");
-      if (nextNote) {
-        nextNote.focus({ preventScroll: true });
-        if (selectionStart !== null && selectionEnd !== null) nextNote.setSelectionRange(selectionStart, selectionEnd);
-      }
-    }
+    this.render(preservedFocus);
+    if (preservedFocus) this.scheduleFocusRestore(preservedFocus);
   }
 
   private shell() {
@@ -796,7 +816,7 @@ export class VersoOverlay extends HTMLElement {
     });
   }
 
-  private render() {
+  private render(preservedFocus?: FocusTarget) {
     const manifest = this.manifest;
     if (!manifest) return;
     if (!this.drawer) this.shell();
@@ -820,7 +840,7 @@ export class VersoOverlay extends HTMLElement {
     const detailScroll =
       sameView && mode === "detail" ? (body.querySelector<HTMLElement>(".detail")?.scrollTop ?? 0) : 0;
     const listScroll = sameView && mode === "list" ? (body.querySelector<HTMLElement>(".list")?.scrollTop ?? 0) : 0;
-    const focusTarget = this.captureFocus(body);
+    const focusTarget = preservedFocus ?? this.captureFocus(body);
     const singleKeys = this.prefs.singleKeyShortcuts;
     const singleKbd = (keys: string) => (singleKeys ? ` ${kbd(keys, { hidden: true })}` : "");
 
@@ -1052,7 +1072,7 @@ export class VersoOverlay extends HTMLElement {
       if (listEl) listEl.scrollTop = listScroll;
     }
     this.lastView = { itemId: item.id, mode };
-    this.restoreFocus(body, focusTarget);
+    this.restoreFocus(preservedFocus ? panel : body, focusTarget);
   }
 }
 

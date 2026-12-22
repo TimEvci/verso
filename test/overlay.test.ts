@@ -657,29 +657,49 @@ describe("the overlay", () => {
     expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
     expect(root.querySelector("ui-drawer-handle")).toBeNull();
 
-    // Select check 1, open detail, type unsaved note draft
+    // Select check 1, open detail, type unsaved note draft and focus textarea with a selection range
     root.querySelector<HTMLButtonElement>('[data-do="go:1"]')?.click();
     const textarea = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
     textarea.value = "Draft note before resize";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea.focus();
+    textarea.setSelectionRange(6, 10, "backward");
 
-    // Resize below 768px -> switches to bottom sheet without losing detail, selection, or draft
+    // Resize below 768px -> switches to bottom sheet without errors, persists draft, and preserves focus & selection
     media.wide.setMatches(false);
     expect(root.querySelector("ui-drawer-content")?.classList.contains("sheet")).toBe(true);
     expect(root.querySelector("ui-drawer-handle")).not.toBeNull();
     expect(root.querySelector("ui-drawer")?.hasAttribute("default-open")).toBe(true);
     expect(root.querySelector(".item-title")?.textContent).toBe("Unarchive releases payouts");
-    expect(root.querySelector<HTMLTextAreaElement>("textarea[data-note]")?.value).toBe("Draft note before resize");
-    expect(JSON.parse(localStorage.getItem("verso:app-v1") ?? "{}").drafts["campaigns.unarchive.reconcile"]).toBe(
-      "Draft note before resize",
-    );
+    const sheetNote = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    expect(sheetNote.value).toBe("Draft note before resize");
+    expect(root.activeElement).toBe(sheetNote);
+    expect(sheetNote.selectionStart).toBe(6);
+    expect(sheetNote.selectionEnd).toBe(10);
+    expect(sheetNote.selectionDirection).toBe("backward");
+    const persisted = JSON.parse(localStorage.getItem(`verso:${parseManifest(raw, hash).id}`) ?? "{}");
+    expect(persisted.drafts?.["campaigns.unarchive.reconcile"]).toBe("Draft note before resize");
 
-    // Open Help and resize back above 768px -> preserves Help view and draft
+    // Resize back above 768px -> preserves note focus, selection range, and draft
+    media.wide.setMatches(true);
+    expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
+    const wideNote = root.querySelector<HTMLTextAreaElement>("textarea[data-note]") as HTMLTextAreaElement;
+    expect(wideNote.value).toBe("Draft note before resize");
+    expect(root.activeElement).toBe(wideNote);
+    expect(wideNote.selectionStart).toBe(6);
+    expect(wideNote.selectionEnd).toBe(10);
+    expect(wideNote.selectionDirection).toBe("backward");
+
+    // Open Help and resize across 768px -> preserves Help view, focus, and draft
     root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
     expect(root.querySelector(".help")).not.toBeNull();
+    media.wide.setMatches(false);
+    expect(root.querySelector("ui-drawer-content")?.classList.contains("sheet")).toBe(true);
+    expect(root.querySelector(".help")).not.toBeNull();
+    expect(root.activeElement).toBe(root.querySelector("[data-help]"));
     media.wide.setMatches(true);
     expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
     expect(root.querySelector(".help")).not.toBeNull();
+    expect(root.activeElement).toBe(root.querySelector("[data-help]"));
 
     // Leave Help -> draft note is still preserved
     root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
@@ -708,6 +728,96 @@ describe("the overlay", () => {
     el.remove();
     expect(media.wide.listeners.size).toBe(0);
     expect(media.coarse.listeners.size).toBe(0);
+  });
+
+  it("preserves focus across the 768px breakpoint in both directions for launcher, rows, header controls, detail, and help", async () => {
+    const { root, media } = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Linux x86_64" });
+
+    // [data-row] in list view
+    const row1 = root.querySelector<HTMLButtonElement>('[data-row="1"]') as HTMLButtonElement;
+    row1.focus();
+    expect(root.activeElement).toBe(row1);
+    media.wide.setMatches(false);
+    expect(root.activeElement).toBe(root.querySelector('[data-row="1"]'));
+    media.wide.setMatches(true);
+    expect(root.activeElement).toBe(root.querySelector('[data-row="1"]'));
+
+    // [data-do="help"] button in header
+    const helpBtn = root.querySelector<HTMLButtonElement>('[data-do="help"]') as HTMLButtonElement;
+    helpBtn.focus();
+    media.wide.setMatches(false);
+    expect(root.activeElement).toBe(root.querySelector('[data-do="help"]'));
+    media.wide.setMatches(true);
+    expect(root.activeElement).toBe(root.querySelector('[data-do="help"]'));
+
+    // ui-drawer-close button in header
+    const closeBtn = root.querySelector<HTMLButtonElement>("ui-drawer-close button") as HTMLButtonElement;
+    closeBtn.focus();
+    media.wide.setMatches(false);
+    expect(root.activeElement).toBe(root.querySelector("ui-drawer-close button"));
+    media.wide.setMatches(true);
+    expect(root.activeElement).toBe(root.querySelector("ui-drawer-close button"));
+
+    // [data-detail] section in detail view
+    root.querySelector<HTMLButtonElement>('[data-do="go:0"]')?.click();
+    const detail = root.querySelector<HTMLElement>("[data-detail]") as HTMLElement;
+    detail.focus();
+    media.wide.setMatches(false);
+    expect(root.querySelector("ui-drawer-content")?.classList.contains("sheet")).toBe(true);
+    expect(root.activeElement).toBe(root.querySelector("[data-detail]"));
+    media.wide.setMatches(true);
+    expect(root.querySelector("ui-drawer-content")?.classList.contains("side")).toBe(true);
+    expect(root.activeElement).toBe(root.querySelector("[data-detail]"));
+
+    // ui-drawer-handle button in narrow sheet falls back to current view target when widening to side
+    media.wide.setMatches(false);
+    const handleBtn = root.querySelector<HTMLButtonElement>("ui-drawer-handle button") as HTMLButtonElement;
+    expect(handleBtn).not.toBeNull();
+    handleBtn.focus();
+    expect(root.activeElement).toBe(handleBtn);
+    media.wide.setMatches(true);
+    expect(root.querySelector("ui-drawer-handle")).toBeNull();
+    expect(root.activeElement).toBe(root.querySelector("[data-detail]"));
+
+    // [data-help] section in help view
+    root.querySelector<HTMLButtonElement>('[data-do="help"]')?.click();
+    const helpEl = root.querySelector<HTMLElement>("[data-help]") as HTMLElement;
+    helpEl.focus();
+    media.wide.setMatches(false);
+    expect(root.activeElement).toBe(root.querySelector("[data-help]"));
+    media.wide.setMatches(true);
+    expect(root.activeElement).toBe(root.querySelector("[data-help]"));
+
+    // Folded drawer with [data-launcher] focused preserves launcher focus in both directions
+    const drawer = root.querySelector("ui-drawer") as HTMLElement & { open: boolean };
+    drawer.open = false;
+    const launcher = root.querySelector<HTMLButtonElement>("[data-launcher]") as HTMLButtonElement;
+    launcher.focus();
+    expect(root.activeElement).toBe(launcher);
+    media.wide.setMatches(false);
+    expect(root.querySelector("ui-drawer-content")?.hasAttribute("hidden")).toBe(true);
+    expect(root.activeElement).toBe(root.querySelector("[data-launcher]"));
+    media.wide.setMatches(true);
+    expect(root.querySelector("ui-drawer-content")?.hasAttribute("hidden")).toBe(true);
+    expect(root.activeElement).toBe(root.querySelector("[data-launcher]"));
+  });
+
+  it("does not steal host page focus or focus hidden panel controls when crossing 768px", async () => {
+    const { root, media } = await mountResponsiveOverlay({ wide: true, coarse: false, platform: "Linux x86_64" });
+    const hostBtn = document.createElement("button");
+    hostBtn.textContent = "Host button";
+    document.body.append(hostBtn);
+    hostBtn.focus();
+    expect(document.activeElement).toBe(hostBtn);
+    expect(root.activeElement).toBeNull();
+
+    media.wide.setMatches(false);
+    expect(document.activeElement).toBe(hostBtn);
+    expect(root.activeElement).toBeNull();
+
+    media.wide.setMatches(true);
+    expect(document.activeElement).toBe(hostBtn);
+    expect(root.activeElement).toBeNull();
   });
   it("derives .launcher accessible name from visible text with .sr context and hidden keycaps", async () => {
     const { root } = await mountA11yOverlay();
