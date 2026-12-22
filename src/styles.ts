@@ -17,9 +17,9 @@ export const overlayCss = `
   --control-shadow: 0 1px 0 rgb(0 0 0 / .04), 0 1px 2px rgb(0 0 0 / .06);
   --focus: #4a4e57;
   --soft: #eff0f2;
-  --pass: #2f9e6a;
+  --pass: #218758;
   --fail: #c23834;
-  --skip: #8b93a1;
+  --skip: #6b7382;
   --ring-track: #e6e8ec;
   --on-status: #ffffff;
   --shadow: 0 0 0 1px rgb(0 0 0 / .04), 0 8px 24px rgb(0 0 0 / .10), 0 2px 6px rgb(0 0 0 / .06);
@@ -119,6 +119,7 @@ ui-drawer-handle button { width: 56px; min-width: var(--target-min); min-height:
 ui-drawer-handle button::after { content: ""; position: absolute; left: 12px; right: 12px; top: 50%; height: 4px; transform: translateY(-50%); border-radius: 999px; background: var(--control-edge); }
 
 .panel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.panel-body { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 
 .top { display: flex; align-items: center; gap: 10px; padding: 12px 12px 10px 16px; }
 .brand { color: var(--text); }
@@ -253,7 +254,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 @keyframes spin { to { transform: rotate(1turn); } }
 .toast { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--bg-2); color: var(--text-2); font: 11.5px var(--mono); overflow-wrap: anywhere; }
 
-.dock { border-top: 1px solid var(--border); padding: 10px 12px 12px; display: grid; gap: 8px; background: var(--bg); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+.dock { flex-shrink: 0; border-top: 1px solid var(--border); padding: 10px 12px 12px; display: grid; gap: 8px; background: var(--bg); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 .error { margin: 0; color: var(--fail); font-size: 12px; }
 .note textarea {
   width: 100%; min-height: 32px; max-height: 96px; resize: none; field-sizing: content; padding: 6px 10px;
@@ -285,6 +286,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-2);
 }
+.help ul + .help-setting { margin-top: 12px; }
 .help-setting-text { display: grid; gap: 2px; min-width: 0; }
 .help-setting-title { font-weight: 500; font-size: 12.5px; color: var(--text); }
 .help-setting-desc { font-size: 11.5px; color: var(--text-3); line-height: 1.35; }
@@ -295,7 +297,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
 }
 .switch[aria-checked="true"] { background: var(--pass); border-color: var(--pass); }
 .switch-thumb {
-  display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--control);
+  display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--control-strong);
   box-shadow: 0 1px 2px rgb(0 0 0 / .2); transition: transform .15s ease;
 }
 .switch[aria-checked="true"] .switch-thumb { transform: translateX(14px); background: var(--on-status); }
@@ -313,6 +315,7 @@ mark { background: color-mix(in srgb, #e2a33b 22%, transparent); color: inherit;
   .btn, .vote, .icon { min-height: var(--target-min); }
   .btn, .vote { min-width: var(--target-min); }
   .icon { width: var(--target-min); min-width: var(--target-min); }
+  .switch::before { content: ""; position: absolute; top: 50%; left: 50%; width: var(--target-min); height: var(--target-min); transform: translate(-50%, -50%); }
   .back { padding: 0 12px 0 8px; }
   .link { padding: 0 10px; }
   .note textarea { min-height: var(--target-min); font-size: 16px; }
