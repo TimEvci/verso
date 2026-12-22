@@ -150,11 +150,22 @@ export interface EvidenceEntry {
   groups: Record<string, string>;
 }
 
+export function parseEvidenceOffset(raw: string | null): number | null {
+  if (raw === null) return -1;
+  if (!/^-?\d+$/.test(raw)) return null;
+  const offset = Number(raw);
+  if (!Number.isSafeInteger(offset)) return null;
+  return offset === 0 ? 0 : offset;
+}
+
 export async function readEvidence(
   file: string,
   match: string,
   offset: number,
 ): Promise<{ offset: number; entries: EvidenceEntry[]; reset: boolean }> {
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new RangeError(`Invalid evidence offset: ${offset}`);
+  }
   const size = await fileSize(file);
   if (size === undefined) return { offset: 0, entries: [], reset: true };
   const reset = offset > size;
@@ -457,7 +468,7 @@ export function createVersoServer({
   }
 
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
-    let corsHeaders: Record<string, string> | undefined;
+    let corsHeaders: Record<string, string> = {};
     try {
       if (!isAllowedHost(request.headers.host)) {
         response.writeHead(403, { "content-type": "application/json" });
@@ -525,7 +536,8 @@ export function createVersoServer({
       if (request.method === "GET" && evidence) {
         const source = manifest.evidence[evidence[1]];
         if (!source) return send(404, { error: "No such evidence source" });
-        const offset = Number(url.searchParams.get("offset") ?? "-1");
+        const offset = parseEvidenceOffset(url.searchParams.get("offset"));
+        if (offset === null) return send(400, { error: "Invalid offset" });
         const file = path.resolve(baseDir, source.file);
         if (offset < 0) return send(200, { offset: (await fileSize(file)) ?? 0, entries: [] });
         return send(200, await readEvidence(file, source.match, offset));
@@ -558,13 +570,13 @@ export function createVersoServer({
       }
       send(404, { error: "Not found" });
     } catch (error) {
+      if (response.destroyed || response.writableEnded) return;
       if (!response.headersSent) {
+        const message = error instanceof Error && error.message ? error.message : "Internal server error";
         response.writeHead(500, { "content-type": "application/json", ...corsHeaders });
-        response.end(
-          JSON.stringify({ error: error instanceof Error && error.message ? error.message : "Internal server error" }),
-        );
-      } else if (!response.writableEnded) {
-        response.end();
+        response.end(JSON.stringify({ error: message }));
+      } else {
+        response.destroy();
       }
     }
   });
