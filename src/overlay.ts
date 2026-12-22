@@ -956,7 +956,6 @@ export class VersoOverlay extends HTMLElement {
             : ""
         }
         ${actions ? `<div class="actions">${actions}</div>` : ""}
-        ${this.output ? `<p class="toast" role="status">${escapeHtml(this.output)}</p>` : ""}
       </section>
       <footer class="dock">
         ${this.error ? `<p class="error" role="alert">${escapeHtml(this.error)}</p>` : ""}
@@ -974,6 +973,7 @@ export class VersoOverlay extends HTMLElement {
           }
           <span class="foot-actions"><button class="link" data-do="copy">Copy${singleKbd("C")}</button><button class="link" data-do="save">Save${singleKbd("E")}</button></span>
         </div>
+        ${this.output ? `<p class="toast" role="status">${escapeHtml(this.output)}</p>` : ""}
       </footer>`;
 
     panel.innerHTML = `
