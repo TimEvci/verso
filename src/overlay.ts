@@ -159,6 +159,7 @@ const kbd = (keys: string, { hidden = false } = {}) =>
   `<kbd${hidden ? ' aria-hidden="true"' : ""}>${escapeHtml(keys)}</kbd>`;
 
 export const PREFS_KEY = "verso:prefs";
+export const DRAFT_PERSIST_MS = 250;
 
 export interface Prefs {
   singleKeyShortcuts: boolean;
@@ -222,6 +223,7 @@ export class VersoOverlay extends HTMLElement {
   private help = false;
   private popped = "";
   private poll?: ReturnType<typeof setInterval>;
+  private draftTimer?: ReturnType<typeof setTimeout>;
   private wideQuery?: MediaQueryList;
   private coarseQuery?: MediaQueryList;
   private shellWide?: boolean;
@@ -232,6 +234,10 @@ export class VersoOverlay extends HTMLElement {
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
   private readonly onWideChange = () => this.onViewportChange();
   private readonly onPointerChange = () => this.render();
+  private readonly onPageHide = () => this.flushDraftPersist();
+  private readonly onVisibilityChange = () => {
+    if (document.visibilityState === "hidden") this.flushDraftPersist();
+  };
 
   get server(): string {
     return this.getAttribute("server") ?? "";
@@ -274,7 +280,13 @@ export class VersoOverlay extends HTMLElement {
         }
       }
     });
+    this.root.addEventListener("focusout", (event) => {
+      const target = event.target;
+      if (target instanceof HTMLTextAreaElement && target.matches("[data-note]")) this.flushDraftPersist();
+    });
     document.addEventListener("keydown", this.onKey, true);
+    window.addEventListener("pagehide", this.onPageHide);
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
     this.poll = setInterval(() => this.refreshEvidence(), 2000);
     await this.refreshEvidence();
   }
@@ -282,26 +294,49 @@ export class VersoOverlay extends HTMLElement {
   disconnectedCallback() {
     this.connectGen++;
     clearInterval(this.poll);
+    this.flushDraftPersist();
     if (this.focusFrame) {
       cancelAnimationFrame(this.focusFrame);
       this.focusFrame = 0;
     }
     document.removeEventListener("keydown", this.onKey, true);
+    window.removeEventListener("pagehide", this.onPageHide);
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.wideQuery?.removeEventListener?.("change", this.onWideChange);
     this.coarseQuery?.removeEventListener?.("change", this.onPointerChange);
   }
 
   private persist() {
+    if (this.draftTimer !== undefined) {
+      clearTimeout(this.draftTimer);
+      this.draftTimer = undefined;
+    }
     if (!this.manifest) return;
     try {
       localStorage.setItem(storageKey(this.manifest), JSON.stringify(this.saved));
     } catch {}
   }
 
+  private scheduleDraftPersist() {
+    if (this.draftTimer !== undefined) clearTimeout(this.draftTimer);
+    this.draftTimer = setTimeout(() => {
+      this.draftTimer = undefined;
+      this.persist();
+    }, DRAFT_PERSIST_MS);
+  }
+
+  private flushDraftPersist() {
+    if (this.draftTimer === undefined) return;
+    clearTimeout(this.draftTimer);
+    this.draftTimer = undefined;
+    if (!this.manifest) return;
+    this.persist();
+  }
+
   private setDraft(itemId: string, value: string) {
     if (value) this.saved.drafts[itemId] = value;
     else delete this.saved.drafts[itemId];
-    this.persist();
+    this.scheduleDraftPersist();
   }
 
   private clearNoteError(textarea?: HTMLTextAreaElement | null) {
@@ -744,7 +779,10 @@ export class VersoOverlay extends HTMLElement {
     const noteFocused = noteEl !== null && this.root.activeElement === noteEl;
     const selectionStart = noteFocused ? noteEl.selectionStart : null;
     const selectionEnd = noteFocused ? noteEl.selectionEnd : null;
-    if (noteEl) this.setDraft(this.item.id, noteEl.value);
+    if (noteEl) {
+      this.setDraft(this.item.id, noteEl.value);
+      this.flushDraftPersist();
+    }
     if (this.drawer) this.saved.folded = !this.isOpen;
     this.shell();
     this.render();
