@@ -169,8 +169,12 @@ export async function readEvidence(
   const entries: EvidenceEntry[] = [];
   const lines = buffer.subarray(0, lastNewline).toString("utf8").split("\n");
   const startedAt = performance.now();
+  // Found in the raw bytes: a decoded line can differ in length from the bytes it came from.
+  let nextLineStart = 0;
   for (let line = 0; line < lines.length; line++) {
-    if (performance.now() - startedAt > MAX_EVIDENCE_TIME_MS) break;
+    // The first line is always scanned, so every poll moves the cursor.
+    if (line > 0 && performance.now() - startedAt > MAX_EVIDENCE_TIME_MS) break;
+    nextLineStart = buffer.indexOf(0x0a, nextLineStart) + 1;
     const rawLine = lines[line]!;
     const text = rawLine.length > MAX_EVIDENCE_LINE_LENGTH ? rawLine.slice(0, MAX_EVIDENCE_LINE_LENGTH) : rawLine;
     const found = pattern.exec(text);
@@ -180,7 +184,7 @@ export async function readEvidence(
     );
     entries.push({ line, text: found[0], groups });
   }
-  return { offset: start + lastNewline + 1, entries, reset };
+  return { offset: start + nextLineStart, entries, reset };
 }
 
 function runCommand(command: string, cwd: string) {
