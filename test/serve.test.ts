@@ -164,6 +164,7 @@ describe("the Verso companion server", () => {
 
   it("falls back to the default shell on Windows when bash is missing", async () => {
     const spawnMock = vi.mocked(childProcess.spawn);
+    spawnMock.mockClear();
     const platform = Object.getOwnPropertyDescriptor(process, "platform");
     Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
     spawnMock.mockImplementation(((command, options) => {
@@ -178,7 +179,7 @@ describe("the Verso companion server", () => {
         });
         return child;
       }
-      // Node's shell:true uses cmd.exe when process.platform is win32, which this host may not have.
+      // Node's shell:true uses cmd.exe when process.platform is win32, which POSIX hosts lack.
       if (platform) Object.defineProperty(process, "platform", platform);
       return actualSpawn.current?.(
         command as string,
@@ -186,12 +187,17 @@ describe("the Verso companion server", () => {
       ) as childProcess.ChildProcess;
     }) as typeof childProcess.spawn);
     try {
-      const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+      const response = await fetch(`${base}/run/invoices.recipients.send/resend`, {
         method: "POST",
         headers: { origin: app },
       });
       expect(response.status).toBe(200);
-      expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
+      const payload = (await response.json()) as { code: number | null; stdout: string };
+      expect(payload.code).toBe(0);
+      expect(payload.stdout.trim()).toBe("resent");
+      expect(
+        spawnMock.mock.calls.map(([, options]) => (options as childProcess.SpawnOptions | undefined)?.shell),
+      ).toEqual(["bash", true]);
       const health = await fetch(`${base}/manifest.json`);
       expect(health.status).toBe(200);
     } finally {
