@@ -189,7 +189,11 @@ export async function readEvidence(
 
 function runCommand(command: string, cwd: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn(command, { cwd, shell: true, env: process.env });
+    const child = spawn(command, {
+      cwd,
+      shell: process.platform === "win32" ? "bash" : true,
+      env: process.env,
+    });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => child.kill("SIGTERM"), COMMAND_TIMEOUT_MS);

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "checkCommand": "pnpm check",
+  "formalCommand": null,
+  "mutationCommand": null,
+  "perfCommand": null,
+  "perfEnvironment": null,
+  "corePaths": ["src/serve.ts", "src/manifest.ts"],
+  "review": {
+    "maxRounds": 2,
+    "requireLiveRepro": true,
+    "dualBuildersOnCore": true
+  },
+  "lander": {
+    "maxBatchSize": 3,
+    "coreSolo": true,
+    "mergeMethod": "rebase"
+  },
+  "labels": {
+    "triage": "triage",
+    "approved": "approved",
+    "perf": "perf",
+    "core": "core"
+  },
+  "models": {}
+}
