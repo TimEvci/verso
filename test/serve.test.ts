@@ -6,7 +6,7 @@ import { type AddressInfo, createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import * as manifestModule from "../src/manifest";
 import {
@@ -477,6 +477,80 @@ describe("the Verso companion server", () => {
 
     const health = await fetch(`${base}/manifest.json`);
     expect(health.status).toBe(200);
+  });
+});
+
+describe("evidence time budget", () => {
+  const budgetLog = path.join(dir, "budget.log");
+  const hits = Array.from({ length: 20 }, (_, i) => `hit ${i}`);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Moves the clock `stepMs` forward on every read, so the budget trips at the same line every run. */
+  function stepClock(stepMs: number) {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => {
+      now += stepMs;
+      return now;
+    });
+  }
+
+  /** Polls the way the overlay does, each time from the offset the previous poll returned. */
+  async function pollUntilIdle(content: Buffer, from = 0) {
+    writeFileSync(budgetLog, content);
+    const polls: Awaited<ReturnType<typeof readEvidence>>[] = [];
+    let cursor = from;
+    while (polls.length < 100) {
+      const poll = await readEvidence(budgetLog, "hit \\d+", cursor);
+      if (poll.offset === cursor) break;
+      polls.push(poll);
+      cursor = poll.offset;
+    }
+    return { polls, cursor, texts: polls.flatMap((poll) => poll.entries.map((entry) => entry.text)) };
+  }
+
+  it.each([
+    { name: "ASCII", prefix: Buffer.from("x "), eol: Buffer.from("\n") },
+    { name: "multibyte", prefix: Buffer.from("é漢🎉 "), eol: Buffer.from("\n") },
+    { name: "invalid UTF-8", prefix: Buffer.from([0xff, 0xc3, 0x28, 0xe2, 0x82, 0x20]), eol: Buffer.from("\n") },
+    { name: "cut character before each newline", prefix: Buffer.from("x "), eol: Buffer.from([0xe2, 0x82, 0x0a]) },
+    { name: "CRLF and blank lines", prefix: Buffer.from("\r\n\n"), eol: Buffer.from("\r\n") },
+  ])("resumes at the first unscanned line without loss or duplicates: $name", async ({ prefix, eol }) => {
+    const complete = Buffer.concat(hits.flatMap((hit) => [prefix, Buffer.from(hit), eol]));
+    const content = Buffer.concat([complete, Buffer.from("hit 99")]);
+    stepClock(90);
+
+    const { polls, cursor, texts } = await pollUntilIdle(content);
+
+    expect(polls.length).toBeGreaterThan(1);
+    expect(texts).toEqual(hits);
+    expect(polls.map((poll) => content[poll.offset - 1])).toEqual(polls.map(() => 0x0a));
+    expect(cursor).toBe(complete.length);
+  });
+
+  it("scans one line per poll when the clock jumps past the budget before the first line", async () => {
+    const content = Buffer.from(`${hits.join("\n")}\n`);
+    stepClock(300);
+
+    const { polls, cursor, texts } = await pollUntilIdle(content);
+
+    expect(polls.map((poll) => poll.entries.length)).toEqual(hits.map(() => 1));
+    expect(texts).toEqual(hits);
+    expect(cursor).toBe(content.length);
+  });
+
+  it("reports a reset once when the first poll after it runs out of budget", async () => {
+    const content = Buffer.from(`${hits.join("\n")}\n`);
+    stepClock(90);
+
+    const { polls, cursor, texts } = await pollUntilIdle(content, content.length + 1000);
+
+    expect(polls.length).toBeGreaterThan(1);
+    expect(polls.map((poll) => poll.reset)).toEqual(polls.map((_, i) => i === 0));
+    expect(texts).toEqual(hits);
+    expect(cursor).toBe(content.length);
   });
 });
 
