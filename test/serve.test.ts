@@ -136,7 +136,7 @@ describe("the Verso companion server", () => {
 
   it("returns HTTP 500 when spawn fails and keeps the server healthy", async () => {
     const spawnMock = vi.mocked(childProcess.spawn);
-    spawnMock.mockImplementationOnce(() => {
+    spawnMock.mockImplementation(() => {
       const child = new EventEmitter() as childProcess.ChildProcess;
       child.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
       child.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
@@ -192,6 +192,40 @@ describe("the Verso companion server", () => {
       });
       expect(response.status).toBe(200);
       expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
+      const health = await fetch(`${base}/manifest.json`);
+      expect(health.status).toBe(200);
+    } finally {
+      if (platform) Object.defineProperty(process, "platform", platform);
+      spawnMock.mockReset();
+      if (actualSpawn.current) spawnMock.mockImplementation(actualSpawn.current);
+    }
+  });
+
+  it("returns HTTP 500 when the Windows fallback spawn throws synchronously", async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    spawnMock.mockImplementation(((_command, options) => {
+      if (options && typeof options === "object" && "shell" in options && options.shell === "bash") {
+        const child = new EventEmitter() as childProcess.ChildProcess;
+        child.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
+        child.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
+        child.kill = () => true;
+        queueMicrotask(() => {
+          const error = Object.assign(new Error("spawn bash ENOENT"), { code: "ENOENT" });
+          child.emit("error", error);
+        });
+        return child;
+      }
+      throw Object.assign(new Error("spawn E2BIG"), { code: "E2BIG" });
+    }) as typeof childProcess.spawn);
+    try {
+      const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({ code: null, stderr: "spawn E2BIG" });
       const health = await fetch(`${base}/manifest.json`);
       expect(health.status).toBe(200);
     } finally {
