@@ -189,24 +189,39 @@ export async function readEvidence(
 
 function runCommand(command: string, cwd: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn(command, {
-      cwd,
-      shell: process.platform === "win32" ? "bash" : true,
-      env: process.env,
-    });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGTERM"), COMMAND_TIMEOUT_MS);
-    child.stdout.on("data", (data) => {
-      stdout += data;
-    });
-    child.stderr.on("data", (data) => {
-      stderr += data;
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000) });
-    });
+    const spawnOnce = (shell: boolean | string, fallbackOnMissingBash: boolean) => {
+      const child = spawn(command, { cwd, shell, env: process.env });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finish = (result: { code: number | null; stdout: string; stderr: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => child.kill("SIGTERM"), COMMAND_TIMEOUT_MS);
+      child.stdout?.on("data", (data) => {
+        stdout += data;
+      });
+      child.stderr?.on("data", (data) => {
+        stderr += data;
+      });
+      child.on("error", (error: NodeJS.ErrnoException) => {
+        if (fallbackOnMissingBash && error.code === "ENOENT") {
+          settled = true;
+          clearTimeout(timer);
+          spawnOnce(true, false);
+          return;
+        }
+        finish({ code: null, stdout: stdout.slice(-8000), stderr: error.message });
+      });
+      child.on("close", (code) => {
+        finish({ code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000) });
+      });
+    };
+    const windows = process.platform === "win32";
+    spawnOnce(windows ? "bash" : true, windows);
   });
 }
 

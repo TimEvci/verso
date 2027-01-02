@@ -18,7 +18,7 @@ Verso is a local human-verification checklist overlay (`<verso-overlay>`) and co
 
 - **Full pipeline:** `pnpm check` passes (TypeScript `tsc`, Biome with `noExplicitAny: error`, Vitest suite, esbuild, and `python3 .agents/verify-skills.py`).
 - **Bundle budgets (`test/build.test.ts`):** CSS < 20 KB, raw `dist/verso.js` < 240 KB, gzipped < 85 KB, and no `@ui-sdk/web` `web.css` import.
-- **Server limits (`src/serve.ts`):** `POST /results` <= 1 MiB (413 above), evidence regex <= 512 chars, tail <= 256 KiB, line <= 16 KiB, scan budget <= 200 ms with cursor resuming on the first unscanned line, zero sync or hot-path `stat`/`readFile` calls.
+- **Server limits (`src/serve.ts`):** `POST /results` <= 1 MiB (413 above), evidence regex <= 512 chars, tail <= 256 KiB, line <= 16,384 UTF-16 code units, scan budget <= 200 ms with cursor resuming on the first unscanned line. Cached `GET /manifest.json` and `GET /verso.js` make zero sync or hot-path `stat`/`readFile` calls; `GET /evidence/*` may call async `stat`.
 - **Accessibility (`test/styles.test.ts`):** >= 4.5:1 text/fail contrast and >= 3:1 control/focus/status/switch contrast in light and dark modes; `--target-min` 24px desktop and 44px on `pointer: coarse`.
 - **Critical-path proof:** Any change to `src/serve.ts` or `src/manifest.ts` requires a failing-before / passing-after test and observed HTTP verification in the PR.
 

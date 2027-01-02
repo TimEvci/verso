@@ -1,3 +1,5 @@
+import * as childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
@@ -20,6 +22,15 @@ import {
 import { raw } from "./fixtures";
 
 vi.mock("../src/manifest", { spy: true });
+const actualSpawn = vi.hoisted(() => ({ current: undefined as typeof childProcess.spawn | undefined }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  actualSpawn.current = actual.spawn;
+  return {
+    ...actual,
+    spawn: vi.fn(actual.spawn),
+  };
+});
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
@@ -121,6 +132,73 @@ describe("the Verso companion server", () => {
     });
     expect(response.status).toBe(200);
     expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
+  });
+
+  it("returns HTTP 500 when spawn fails and keeps the server healthy", async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    spawnMock.mockImplementationOnce(() => {
+      const child = new EventEmitter() as childProcess.ChildProcess;
+      child.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
+      child.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
+      child.kill = () => true;
+      queueMicrotask(() => {
+        const error = Object.assign(new Error("spawn bash ENOENT"), { code: "ENOENT" });
+        child.emit("error", error);
+      });
+      return child;
+    });
+    try {
+      const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({ code: null, stderr: "spawn bash ENOENT" });
+      const health = await fetch(`${base}/manifest.json`);
+      expect(health.status).toBe(200);
+    } finally {
+      spawnMock.mockReset();
+      if (actualSpawn.current) spawnMock.mockImplementation(actualSpawn.current);
+    }
+  });
+
+  it("falls back to the default shell on Windows when bash is missing", async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    spawnMock.mockImplementation(((command, options) => {
+      if (options && typeof options === "object" && "shell" in options && options.shell === "bash") {
+        const child = new EventEmitter() as childProcess.ChildProcess;
+        child.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
+        child.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
+        child.kill = () => true;
+        queueMicrotask(() => {
+          const error = Object.assign(new Error("spawn bash ENOENT"), { code: "ENOENT" });
+          child.emit("error", error);
+        });
+        return child;
+      }
+      // Node's shell:true uses cmd.exe when process.platform is win32, which this host may not have.
+      if (platform) Object.defineProperty(process, "platform", platform);
+      return actualSpawn.current?.(
+        command as string,
+        options as childProcess.SpawnOptions,
+      ) as childProcess.ChildProcess;
+    }) as typeof childProcess.spawn);
+    try {
+      const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(response.status).toBe(200);
+      expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
+      const health = await fetch(`${base}/manifest.json`);
+      expect(health.status).toBe(200);
+    } finally {
+      if (platform) Object.defineProperty(process, "platform", platform);
+      spawnMock.mockReset();
+      if (actualSpawn.current) spawnMock.mockImplementation(actualSpawn.current);
+    }
   });
 
   it("refuses a command from another origin", async () => {
