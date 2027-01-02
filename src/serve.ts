@@ -190,7 +190,18 @@ export async function readEvidence(
 function runCommand(command: string, cwd: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     const spawnOnce = (shell: boolean | string, fallbackOnMissingBash: boolean) => {
-      const child = spawn(command, { cwd, shell, env: process.env });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(command, { cwd, shell, env: process.env });
+      } catch (error) {
+        if (fallbackOnMissingBash && (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          spawnOnce(true, false);
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        resolve({ code: null, stdout: "", stderr: message });
+        return;
+      }
       let stdout = "";
       let stderr = "";
       let settled = false;
