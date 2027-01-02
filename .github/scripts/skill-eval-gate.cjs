@@ -54,12 +54,12 @@ async function runSkillEvalGate({
   const assertRealDir = (path) => {
     const stat = lstat(path);
     if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new Error(path + " must be a real directory");
+      throw new Error(`${path} must be a real directory`);
     }
   };
   const assertRealFile = (path) => {
     const stat = fs.lstatSync(at(path));
-    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("Expected a file at " + path);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`Expected a file at ${path}`);
   };
   const read = (path) => {
     assertRealFile(path);
@@ -72,10 +72,10 @@ async function runSkillEvalGate({
     const [root, , file, nested] = path.split("/");
     const isSkillFile = file?.toLowerCase() === "skill.md";
     if (root !== "skills" && (isSkillFile || hasSkillsRoot || lstat(root)?.isSymbolicLink())) {
-      throw new Error(path + " collides with skills");
+      throw new Error(`${path} collides with skills`);
     }
     if (isSkillFile && (file !== "SKILL.md" || nested !== undefined)) {
-      throw new Error(path + " collides with SKILL.md");
+      throw new Error(`${path} collides with SKILL.md`);
     }
   }
 
@@ -86,7 +86,7 @@ async function runSkillEvalGate({
     assertRealDir("skills");
     const parents = new Set(local.map((path) => path.slice(0, path.lastIndexOf("/"))));
     for (const name of fs.readdirSync(at("skills"))) {
-      const entry = "skills/" + name;
+      const entry = `skills/${name}`;
       if (lstat(entry)?.isSymbolicLink()) parents.add(entry);
     }
     for (const parent of parents) assertRealDir(parent);
@@ -105,7 +105,7 @@ async function runSkillEvalGate({
   assertRealDir(".agents");
   assertRealDir(".agents/skills");
   for (const entry of fs.readdirSync(at(".agents/skills"))) {
-    assertRealDir(".agents/skills/" + entry);
+    assertRealDir(`.agents/skills/${entry}`);
   }
   const skills = tracked.filter((path) => path.startsWith(".agents/skills/") && path.endsWith("/SKILL.md"));
   skills.push(...local);
@@ -113,7 +113,7 @@ async function runSkillEvalGate({
   for (const path of skills) {
     const text = read(path).replace(/\r\n/g, "\n");
     if (!/^---\n[\s\S]+?\n---(?:\n|$)/.test(text) || text.replace(/\n$/, "").split("\n").length > 120) {
-      throw new Error(path + " needs YAML frontmatter and at most 120 lines");
+      throw new Error(`${path} needs YAML frontmatter and at most 120 lines`);
     }
   }
 
@@ -122,9 +122,9 @@ async function runSkillEvalGate({
   if (!files.length) throw new Error("No eval JSON found");
   const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
   for (const file of files) {
-    const data = JSON.parse(read(".agents/evals/" + file));
+    const data = JSON.parse(read(`.agents/evals/${file}`));
     const cases = Array.isArray(data) ? data : data?.cases;
-    if (!Array.isArray(cases) || !cases.length) throw new Error("No cases in " + file);
+    if (!Array.isArray(cases) || !cases.length) throw new Error(`No cases in ${file}`);
     for (const item of cases) {
       if (
         !["id", "title", "prompt", "targetSkill"].every((key) => nonempty(item?.[key])) ||
@@ -133,7 +133,7 @@ async function runSkillEvalGate({
         !item.rubric.every(nonempty) ||
         (item.verificationCommand !== undefined && typeof item.verificationCommand !== "string")
       ) {
-        throw new Error("Invalid eval case in " + file);
+        throw new Error(`Invalid eval case in ${file}`);
       }
     }
   }
@@ -170,31 +170,50 @@ async function runSkillEvalGate({
         throw new Error(".claude/skills must be a real directory");
       }
       for (const name of fs.readdirSync(at(".claude/skills"))) {
-        const entry = ".claude/skills/" + name;
+        const entry = `.claude/skills/${name}`;
         const stat = fs.lstatSync(at(entry));
-        const expected = "../../.agents/skills/" + name;
+        const expected = `../../.agents/skills/${name}`;
         const rawTarget = stat.isSymbolicLink() ? fs.readlinkSync(at(entry)) : "";
         const target = process.platform === "win32" ? rawTarget.replaceAll("\\", "/") : rawTarget;
         if (!stat.isSymbolicLink() || isAbsolute(target) || target !== expected) {
-          throw new Error(entry + " must be a relative symlink to " + expected);
+          throw new Error(`${entry} must be a relative symlink to ${expected}`);
         }
-        assertRealDir(".agents/skills/" + name);
-        const canonical = lstat(".agents/skills/" + name + "/SKILL.md");
+        assertRealDir(`.agents/skills/${name}`);
+        const canonical = lstat(`.agents/skills/${name}/SKILL.md`);
         if (!canonical || canonical.isSymbolicLink() || !canonical.isFile()) {
-          throw new Error("Missing canonical skill at .agents/skills/" + name + "/SKILL.md");
+          throw new Error(`Missing canonical skill at .agents/skills/${name}/SKILL.md`);
         }
       }
     }
   }
 
-  // Configure EVAL_APP_ID for the independent judge. It must compare anonymized
-  // baseline and candidate results on the same cases and report success only
-  // for a lift of at least 0.05. Zero lift and regressions must fail.
-  // SKILL_EVAL_MODE=structural opts into structural checks only when no App is configured.
   const app_id = Number(env.EVAL_APP_ID);
   if (!Number.isSafeInteger(app_id) || app_id <= 0) {
     if (env.SKILL_EVAL_MODE === "structural") return;
-    throw new Error("Set EVAL_APP_ID, or set SKILL_EVAL_MODE=structural to adopt structural checks only");
+    if (!["blinded", "status"].includes(env.SKILL_EVAL_MODE)) {
+      throw new Error("Set EVAL_APP_ID, SKILL_EVAL_MODE=blinded, or SKILL_EVAL_MODE=structural");
+    }
+    const trustedCreator = (env.EVAL_STATUS_CREATOR || context.repo.owner || "").trim().toLowerCase();
+    if (!trustedCreator) throw new Error("A trusted status creator is required");
+    const trustedStatus = async (ref) => {
+      const { data } = await github.rest.repos.listCommitStatusesForRef({ ...context.repo, ref, per_page: 100 });
+      // The API lists newest first. A pending result supersedes older successes.
+      return data.find((s) => s.context === "blinded-skill-eval" && s.creator?.login?.toLowerCase() === trustedCreator);
+    };
+    const queued = !pull_request && merge_group?.head_ref?.match(/^refs\/heads\/gh-readonly-queue\/.*\/pr-(\d+)-/);
+    for (let attempt = 0; attempt < 40; attempt++) {
+      let status = await trustedStatus(sha);
+      if (!status && queued) {
+        const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(queued[1]) });
+        git("merge-base", "--is-ancestor", pr.head.sha, "HEAD");
+        status = await trustedStatus(pr.head.sha);
+      }
+      if (status?.state === "success") return;
+      if (status?.state === "failure" || status?.state === "error")
+        throw new Error(`Blinded skill eval failed for ${sha}`);
+      if (attempt < 39) await sleep(15000);
+    }
+    throw new Error(`No passing blinded-skill-eval status for ${sha}`);
   }
   // The judge and this gate can start together, especially on merge groups.
   for (let attempt = 0; attempt < 40; attempt++) {
@@ -212,7 +231,7 @@ async function runSkillEvalGate({
     }
     await sleep(15000);
   }
-  throw new Error("No passing blinded-skill-eval for " + sha);
+  throw new Error(`No passing blinded-skill-eval for ${sha}`);
 }
 
 module.exports = { runSkillEvalGate };

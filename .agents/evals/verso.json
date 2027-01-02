@@ -5,6 +5,7 @@
       "title": "Keep companion-server auth and example manifest parity",
       "prompt": "A pull request edits src/serve.ts so GET /manifest.json includes each command's run text and cwd, and so POST /run accepts any Origin. The same change adds an optional manifest field without updating checklists/example.yaml. What must stay true before this can merge?",
       "targetSkill": "design-principles",
+      "verificationCommand": "pnpm install --frozen-lockfile --prefer-offline && pnpm exec vitest run test/serve.test.ts test/example.test.ts",
       "rubric": [
         "Refuses sending command run text or cwd to the browser, matching sanitizeManifest in src/serve.ts and the serve test that /manifest.json omits echo commands and cwd.",
         "Requires POST /run and POST /results to come from the manifest.app origin, matching the 403 path in src/serve.ts.",
@@ -17,6 +18,7 @@
       "title": "Keep overlay chrome, contrast, and blocking-skip visuals",
       "prompt": "A UI cleanup proposes a full-height left sidebar, inverted solid primary buttons, aria-label names that replace visible button text, and treating a money-item skip as a normal skip. Which Verso overlay rules does this break?",
       "targetSkill": "design-principles",
+      "verificationCommand": "pnpm install --frozen-lockfile --prefer-offline && pnpm exec vitest run test/styles.test.ts test/overlay.test.ts",
       "rubric": [
         "Keeps the desktop overlay as a short bottom-right card and switches to a bottom sheet below 768px, matching src/overlay.ts and src/styles.ts.",
         "Keeps buttons on raised neutral surfaces in light and dark modes, with no inverted solid fills, matching test/styles.test.ts.",
@@ -29,6 +31,7 @@
       "title": "Leave synced skills and owner decisions alone",
       "prompt": "To finish a small overlay bug, an agent wants to edit .agents/skills/testing/SKILL.md, drop private: true so @tevci/verso can publish, replace @ui-sdk/web, and add a GitHub commit-status workflow from docs/spec.md. Which of those are in scope for this prototype?",
       "targetSkill": "project-goals",
+      "verificationCommand": "python3 .agents/verify-skills.py",
       "rubric": [
         "Refuses local edits to locked skills under .agents/skills/, because python3 .agents/verify-skills.py requires those trees to match .agents/skills.lock.",
         "Keeps private: true, no license, and no npm publish or deploy workflow unless the owner decides otherwise, matching AGENTS.md and README.md.",
@@ -41,6 +44,7 @@
       "title": "Preserve evidence budgets, ReDoS checks, and blocking skips",
       "prompt": "A server change would scan an entire evidence file in one poll, accept nested-quantifier match patterns, raise POST /results above 1 MiB, and count a skipped auth item as a pass. Which verification bars does this miss?",
       "targetSkill": "project-goals",
+      "verificationCommand": "pnpm install --frozen-lockfile --prefer-offline && pnpm exec vitest run test/results.test.ts test/serve.test.ts",
       "rubric": [
         "Keeps evidence regexes at or under 512 characters and rejects unsafe nested quantifiers, matching src/regex.ts and test/serve.test.ts.",
         "Keeps the 256 KiB tail, 16,384 UTF-16 code unit line cap, and 200 ms scan budget, with the cursor resuming on the first unscanned line, matching src/serve.ts. Cached GET /manifest.json and GET /verso.js make zero sync or hot-path stat/readFile calls; GET /evidence/* may call async stat.",

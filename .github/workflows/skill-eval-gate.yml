@@ -8,6 +8,8 @@ on:
 permissions:
   contents: read
   checks: read
+  statuses: read
+  pull-requests: read
 
 jobs:
   skill-eval:
@@ -20,10 +22,14 @@ jobs:
       - name: Validate skills and eval cases and require a blinded A/B pass
         uses: actions/github-script@v8
         env:
+          EVAL_STATUS_CREATOR: ${{ vars.EVAL_STATUS_CREATOR }}
           EVAL_APP_ID: ${{ vars.EVAL_APP_ID }}
           SKILL_EVAL_MODE: ${{ vars.SKILL_EVAL_MODE }}
         with:
           script: |
-            const { resolve } = require('node:path')
-            const { runSkillEvalGate } = require(resolve('.github/scripts/skill-eval-gate.cjs'))
-            await runSkillEvalGate({ github, context })
+            const base = context.payload.pull_request?.base?.sha ?? context.payload.merge_group?.base_sha
+            const git = (...args) => require('node:child_process').execFileSync('git', args), file = '.github/scripts/skill-eval-gate.cjs'
+            const fromBase = git('cat-file', '-e', `${base}^{commit}`) && git('ls-tree', '--name-only', base, '--', file).length > 0
+            const path = fromBase ? require('node:path').join(process.env.RUNNER_TEMP || require('node:os').tmpdir(), 'skill-eval-gate.cjs') : require('node:path').resolve(file)
+            if (fromBase) require('node:fs').writeFileSync(path, git('show', `${base}:${file}`))
+            await require(path).runSkillEvalGate({ github, context })

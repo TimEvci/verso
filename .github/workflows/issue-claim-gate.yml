@@ -17,11 +17,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
-          sparse-checkout-cone-mode: false
+          fetch-depth: 0
       - uses: actions/github-script@v8
         with:
           script: |
-            const { resolve } = require('node:path')
-            const { runIssueClaimGate } = require(resolve('.github/scripts/issue-claim-gate.cjs'))
-            await runIssueClaimGate({ github, context })
+            const base = context.payload.pull_request?.base?.sha ?? context.payload.merge_group?.base_sha
+            const git = (...args) => require('node:child_process').execFileSync('git', args), file = '.github/scripts/issue-claim-gate.cjs'
+            const fromBase = git('cat-file', '-e', `${base}^{commit}`) && git('ls-tree', '--name-only', base, '--', file).length > 0
+            const path = fromBase ? require('node:path').join(process.env.RUNNER_TEMP || require('node:os').tmpdir(), 'issue-claim-gate.cjs') : require('node:path').resolve(file)
+            if (fromBase) require('node:fs').writeFileSync(path, git('show', `${base}:${file}`))
+            await require(path).runIssueClaimGate({ github, context })

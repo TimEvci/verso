@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "checkCommand": "pnpm check",
+  "checkCommand": "pnpm install --frozen-lockfile --prefer-offline && pnpm check",
   "formalCommand": null,
   "mutationCommand": null,
   "perfCommand": null,
