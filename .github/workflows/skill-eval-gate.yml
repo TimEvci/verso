@@ -1,0 +1,29 @@
+name: Skill evaluation gate
+on:
+  # Filter inside the job so the required check also reports on unrelated PRs.
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+  checks: read
+
+jobs:
+  skill-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate skills and eval cases and require a blinded A/B pass
+        uses: actions/github-script@v8
+        env:
+          EVAL_APP_ID: ${{ vars.EVAL_APP_ID }}
+          SKILL_EVAL_MODE: ${{ vars.SKILL_EVAL_MODE }}
+        with:
+          script: |
+            const { resolve } = require('node:path')
+            const { runSkillEvalGate } = require(resolve('.github/scripts/skill-eval-gate.cjs'))
+            await runSkillEvalGate({ github, context })

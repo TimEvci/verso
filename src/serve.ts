@@ -171,8 +171,12 @@ async function readEvidenceWithPattern(
   const entries: EvidenceEntry[] = [];
   const lines = buffer.subarray(0, lastNewline).toString("utf8").split("\n");
   const startedAt = performance.now();
+  // Found in the raw bytes: a decoded line can differ in length from the bytes it came from.
+  let nextLineStart = 0;
   for (let line = 0; line < lines.length; line++) {
-    if (performance.now() - startedAt > MAX_EVIDENCE_TIME_MS) break;
+    // The first line is always scanned, so every poll moves the cursor.
+    if (line > 0 && performance.now() - startedAt > MAX_EVIDENCE_TIME_MS) break;
+    nextLineStart = buffer.indexOf(0x0a, nextLineStart) + 1;
     const rawLine = lines[line]!;
     const text = rawLine.length > MAX_EVIDENCE_LINE_LENGTH ? rawLine.slice(0, MAX_EVIDENCE_LINE_LENGTH) : rawLine;
     const found = pattern.exec(text);
@@ -182,7 +186,7 @@ async function readEvidenceWithPattern(
     );
     entries.push({ line, text: found[0], groups });
   }
-  return { offset: start + lastNewline + 1, entries, reset };
+  return { offset: start + nextLineStart, entries, reset };
 }
 
 export async function readEvidence(
@@ -197,20 +201,50 @@ export async function readEvidence(
 
 function runCommand(command: string, cwd: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn(command, { cwd, shell: true, env: process.env });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGTERM"), COMMAND_TIMEOUT_MS);
-    child.stdout.on("data", (data) => {
-      stdout += data;
-    });
-    child.stderr.on("data", (data) => {
-      stderr += data;
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000) });
-    });
+    const spawnOnce = (shell: boolean | string, fallbackOnMissingBash: boolean) => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(command, { cwd, shell, env: process.env });
+      } catch (error) {
+        if (fallbackOnMissingBash && (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          spawnOnce(true, false);
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        resolve({ code: null, stdout: "", stderr: message });
+        return;
+      }
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finish = (result: { code: number | null; stdout: string; stderr: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => child.kill("SIGTERM"), COMMAND_TIMEOUT_MS);
+      child.stdout?.on("data", (data) => {
+        stdout += data;
+      });
+      child.stderr?.on("data", (data) => {
+        stderr += data;
+      });
+      child.on("error", (error: NodeJS.ErrnoException) => {
+        if (fallbackOnMissingBash && error.code === "ENOENT") {
+          settled = true;
+          clearTimeout(timer);
+          spawnOnce(true, false);
+          return;
+        }
+        finish({ code: null, stdout: stdout.slice(-8000), stderr: error.message });
+      });
+      child.on("close", (code) => {
+        finish({ code, stdout: stdout.slice(-8000), stderr: stderr.slice(-8000) });
+      });
+    };
+    const windows = process.platform === "win32";
+    spawnOnce(windows ? "bash" : true, windows);
   });
 }
 

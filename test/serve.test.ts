@@ -1,3 +1,5 @@
+import * as childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
@@ -6,7 +8,7 @@ import { type AddressInfo, createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import * as manifestModule from "../src/manifest";
 import * as regexModule from "../src/regex";
@@ -22,6 +24,15 @@ import { raw } from "./fixtures";
 
 vi.mock("../src/manifest", { spy: true });
 vi.mock("../src/regex", { spy: true });
+const actualSpawn = vi.hoisted(() => ({ current: undefined as typeof childProcess.spawn | undefined }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  actualSpawn.current = actual.spawn;
+  return {
+    ...actual,
+    spawn: vi.fn(actual.spawn),
+  };
+});
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
@@ -123,6 +134,113 @@ describe("the Verso companion server", () => {
     });
     expect(response.status).toBe(200);
     expect((await response.json()).json).toEqual({ start: "/a", vars: { brand: "B" } });
+  });
+
+  it("returns HTTP 500 when spawn fails and keeps the server healthy", async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    spawnMock.mockImplementation(() => {
+      const child = new EventEmitter() as childProcess.ChildProcess;
+      child.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
+      child.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
+      child.kill = () => true;
+      queueMicrotask(() => {
+        const error = Object.assign(new Error("spawn bash ENOENT"), { code: "ENOENT" });
+        child.emit("error", error);
+      });
+      return child;
+    });
+    try {
+      const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({ code: null, stderr: "spawn bash ENOENT" });
+      const health = await fetch(`${base}/manifest.json`);
+      expect(health.status).toBe(200);
+    } finally {
+      spawnMock.mockReset();
+      if (actualSpawn.current) spawnMock.mockImplementation(actualSpawn.current);
+    }
+  });
+
+  it("falls back to the default shell on Windows when bash is missing", async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    spawnMock.mockClear();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    spawnMock.mockImplementation(((command, options) => {
+      if (options && typeof options === "object" && "shell" in options && options.shell === "bash") {
+        const child = new EventEmitter() as childProcess.ChildProcess;
+        child.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
+        child.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
+        child.kill = () => true;
+        queueMicrotask(() => {
+          const error = Object.assign(new Error("spawn bash ENOENT"), { code: "ENOENT" });
+          child.emit("error", error);
+        });
+        return child;
+      }
+      // Node's shell:true uses cmd.exe when process.platform is win32, which POSIX hosts lack.
+      if (platform) Object.defineProperty(process, "platform", platform);
+      return actualSpawn.current?.(
+        command as string,
+        options as childProcess.SpawnOptions,
+      ) as childProcess.ChildProcess;
+    }) as typeof childProcess.spawn);
+    try {
+      const response = await fetch(`${base}/run/invoices.recipients.send/resend`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(response.status).toBe(200);
+      const payload = (await response.json()) as { code: number | null; stdout: string };
+      expect(payload.code).toBe(0);
+      expect(payload.stdout.trim()).toBe("resent");
+      expect(
+        spawnMock.mock.calls.map(([, options]) => (options as childProcess.SpawnOptions | undefined)?.shell),
+      ).toEqual(["bash", true]);
+      const health = await fetch(`${base}/manifest.json`);
+      expect(health.status).toBe(200);
+    } finally {
+      if (platform) Object.defineProperty(process, "platform", platform);
+      spawnMock.mockReset();
+      if (actualSpawn.current) spawnMock.mockImplementation(actualSpawn.current);
+    }
+  });
+
+  it("returns HTTP 500 when the Windows fallback spawn throws synchronously", async () => {
+    const spawnMock = vi.mocked(childProcess.spawn);
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    spawnMock.mockImplementation(((_command, options) => {
+      if (options && typeof options === "object" && "shell" in options && options.shell === "bash") {
+        const child = new EventEmitter() as childProcess.ChildProcess;
+        child.stdout = new EventEmitter() as childProcess.ChildProcess["stdout"];
+        child.stderr = new EventEmitter() as childProcess.ChildProcess["stderr"];
+        child.kill = () => true;
+        queueMicrotask(() => {
+          const error = Object.assign(new Error("spawn bash ENOENT"), { code: "ENOENT" });
+          child.emit("error", error);
+        });
+        return child;
+      }
+      throw Object.assign(new Error("spawn E2BIG"), { code: "E2BIG" });
+    }) as typeof childProcess.spawn);
+    try {
+      const response = await fetch(`${base}/run/invoices.recipients.send/setup`, {
+        method: "POST",
+        headers: { origin: app },
+      });
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({ code: null, stderr: "spawn E2BIG" });
+      const health = await fetch(`${base}/manifest.json`);
+      expect(health.status).toBe(200);
+    } finally {
+      if (platform) Object.defineProperty(process, "platform", platform);
+      spawnMock.mockReset();
+      if (actualSpawn.current) spawnMock.mockImplementation(actualSpawn.current);
+    }
   });
 
   it("refuses a command from another origin", async () => {
@@ -479,6 +597,80 @@ describe("the Verso companion server", () => {
 
     const health = await fetch(`${base}/manifest.json`);
     expect(health.status).toBe(200);
+  });
+});
+
+describe("evidence time budget", () => {
+  const budgetLog = path.join(dir, "budget.log");
+  const hits = Array.from({ length: 20 }, (_, i) => `hit ${i}`);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Moves the clock `stepMs` forward on every read, so the budget trips at the same line every run. */
+  function stepClock(stepMs: number) {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => {
+      now += stepMs;
+      return now;
+    });
+  }
+
+  /** Polls the way the overlay does, each time from the offset the previous poll returned. */
+  async function pollUntilIdle(content: Buffer, from = 0) {
+    writeFileSync(budgetLog, content);
+    const polls: Awaited<ReturnType<typeof readEvidence>>[] = [];
+    let cursor = from;
+    while (polls.length < 100) {
+      const poll = await readEvidence(budgetLog, "hit \\d+", cursor);
+      if (poll.offset === cursor) break;
+      polls.push(poll);
+      cursor = poll.offset;
+    }
+    return { polls, cursor, texts: polls.flatMap((poll) => poll.entries.map((entry) => entry.text)) };
+  }
+
+  it.each([
+    { name: "ASCII", prefix: Buffer.from("x "), eol: Buffer.from("\n") },
+    { name: "multibyte", prefix: Buffer.from("é漢🎉 "), eol: Buffer.from("\n") },
+    { name: "invalid UTF-8", prefix: Buffer.from([0xff, 0xc3, 0x28, 0xe2, 0x82, 0x20]), eol: Buffer.from("\n") },
+    { name: "cut character before each newline", prefix: Buffer.from("x "), eol: Buffer.from([0xe2, 0x82, 0x0a]) },
+    { name: "CRLF and blank lines", prefix: Buffer.from("\r\n\n"), eol: Buffer.from("\r\n") },
+  ])("resumes at the first unscanned line without loss or duplicates: $name", async ({ prefix, eol }) => {
+    const complete = Buffer.concat(hits.flatMap((hit) => [prefix, Buffer.from(hit), eol]));
+    const content = Buffer.concat([complete, Buffer.from("hit 99")]);
+    stepClock(90);
+
+    const { polls, cursor, texts } = await pollUntilIdle(content);
+
+    expect(polls.length).toBeGreaterThan(1);
+    expect(texts).toEqual(hits);
+    expect(polls.map((poll) => content[poll.offset - 1])).toEqual(polls.map(() => 0x0a));
+    expect(cursor).toBe(complete.length);
+  });
+
+  it("scans one line per poll when the clock jumps past the budget before the first line", async () => {
+    const content = Buffer.from(`${hits.join("\n")}\n`);
+    stepClock(300);
+
+    const { polls, cursor, texts } = await pollUntilIdle(content);
+
+    expect(polls.map((poll) => poll.entries.length)).toEqual(hits.map(() => 1));
+    expect(texts).toEqual(hits);
+    expect(cursor).toBe(content.length);
+  });
+
+  it("reports a reset once when the first poll after it runs out of budget", async () => {
+    const content = Buffer.from(`${hits.join("\n")}\n`);
+    stepClock(90);
+
+    const { polls, cursor, texts } = await pollUntilIdle(content, content.length + 1000);
+
+    expect(polls.length).toBeGreaterThan(1);
+    expect(polls.map((poll) => poll.reset)).toEqual(polls.map((_, i) => i === 0));
+    expect(texts).toEqual(hits);
+    expect(cursor).toBe(content.length);
   });
 });
 
