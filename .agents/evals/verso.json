@@ -43,7 +43,7 @@
       "targetSkill": "project-goals",
       "rubric": [
         "Keeps evidence regexes at or under 512 characters and rejects unsafe nested quantifiers, matching src/regex.ts and test/serve.test.ts.",
-        "Keeps the 256 KiB tail, 16 KiB line cap, and 200 ms scan budget, with the cursor resuming on the first unscanned line, matching src/serve.ts.",
+        "Keeps the 256 KiB tail, 16,384 UTF-16 code unit line cap, and 200 ms scan budget, with the cursor resuming on the first unscanned line, matching src/serve.ts. Cached GET /manifest.json and GET /verso.js make zero sync or hot-path stat/readFile calls; GET /evidence/* may call async stat.",
         "Rejects POST /results bodies above 1 MiB with 413 and writes no file, matching src/serve.ts and test/serve.test.ts.",
         "Treats a skip on money or auth as a blocking skip that fails summarize(), matching src/results.ts and test/results.test.ts."
       ]
